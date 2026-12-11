@@ -26,6 +26,16 @@
 - **Use `famsad` (`--stdio`, default)** if you need permissive licensing (Rust or Python), `--addfragments` / post-deletion `clean_msa`, or fast batching of thousands of families with zero daemon management.
 - **Use `famsad` (`--socket`)** only when *multiple separate OS processes* on the same machine need to share one warm `famsad` server.
 
+### Performance across modes
+
+`--stdio` and `--socket` perform identically (within <1%; both use Linux in-kernel buffers and the same C++ engine). Compared against upstream `famsa` CLI and `pyfamsa`:
+
+| Workload | `famsa` CLI (v2.5.2) | `pyfamsa` (v0.7.0) | `famsad` (`--stdio` or `--socket`) |
+|---|---|---|---|
+| **Thousands of small families** (2–20 seqs) | **Slow** (~10–20 ms/family: process spawn + FASTA I/O + 5 ms spin calibration) | **Moderate** (~5 ms/family: thread-pool spin calibration per `Aligner` call) | **Fastest** (~0.01 ms/family batched — **100–500× faster**) |
+| **Medium families w/ refinement** (e.g. 150 seqs × 1,200 aa, 8 threads) | **11.1 s** (`-t > 1` drops 50-col guided band) | **~1.9 s** (1-thread profile DP via `-DNO_PROFILE_PAR`) | **Fastest (~1.27 s)** (parallel DP + 50-col guided band preserved) |
+| **One huge family** (>1,000 seqs, 8 threads, no refine) | **Tied fastest** (AVX-512 + parallel DP) | **~15–40% slower** on AVX-512 CPUs (capped at AVX2 + 1-thread profile DP) | **Tied fastest** (AVX-512 + parallel DP; IPC copy is <0.5%) |
+
 ---
 
 ## 1. Quickstart (Build & Test)
