@@ -1,0 +1,11 @@
+build/
+bin/
+target/
+scratch/
+ref/pyfamsa/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+dist/
+*.sock

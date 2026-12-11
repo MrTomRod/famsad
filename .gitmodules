@@ -1,0 +1,3 @@
+[submodule "ref/FAMSA"]
+	path = ref/FAMSA
+	url = https://github.com/refresh-bio/FAMSA.git
