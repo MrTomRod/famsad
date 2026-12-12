@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 import sys
+from unittest import mock
 from pathlib import Path
 import unittest
 
@@ -124,6 +126,52 @@ class TestPythonFamsadClient(unittest.TestCase):
                         _ungap(mat.row(0)),
                         b"MKTVRQERLKSIVRILERSK" + (b"A" * (idx % 4)),
                     )
+
+
+def _mutated_family(n: int, length: int, seed: int) -> list[bytes]:
+    """Deterministic family of long related proteins (wide enough for FAMSA's parallel DP)."""
+    import random
+
+    rng = random.Random(seed)
+    aa = b"ACDEFGHIKLMNPQRSTVWY"
+    root = bytes(rng.choice(aa) for _ in range(length))
+    out = []
+    for _ in range(n):
+        s = bytearray()
+        for c in root:
+            r = rng.random()
+            if r < 0.03:
+                continue  # deletion
+            s.append(rng.choice(aa) if r < 0.15 else c)
+            if r > 0.98:
+                s.extend(rng.choice(aa) for _ in range(rng.randint(1, 4)))  # insertion
+        out.append(bytes(s))
+    return out
+
+
+@unittest.skipIf(os.environ.get("FAMSAD_SOCKET"), "needs private --stdio servers")
+class TestJobThreadCap(unittest.TestCase):
+    def test_output_independent_of_thread_cap(self) -> None:
+        seqs = _mutated_family(60, 1400, seed=7)
+        opts = AlignOptions(guide_tree="upgma", refine_mode="on")
+        results = {}
+        for cap in (None, "1", "0"):
+            env = dict(os.environ)
+            env.pop("FAMSAD_JOB_THREAD_CAP", None)
+            if cap is not None:
+                env["FAMSAD_JOB_THREAD_CAP"] = cap
+            with mock.patch.dict(os.environ, env, clear=True):
+                for threads in (1, 4):
+                    with FamsadClient(options=opts, threads=threads) as client:
+                        results[(cap, threads)] = client.align_sequences(seqs)
+                        dists = client.compute_distances(seqs[:20], as_pid=True)
+                        results[(cap, threads, "pid")] = list(dists)
+        ref = results[(None, 1)]
+        for key, val in results.items():
+            if len(key) == 2:
+                self.assertEqual(val, ref, f"alignment differs for cap/threads={key}")
+            else:
+                self.assertEqual(val, results[(None, 1, "pid")], f"distances differ for {key}")
 
 
 if __name__ == "__main__":

@@ -20,9 +20,10 @@ Patches applied:
 7. Harden runtime CPUID/XCR0 SIMD detection; run thread-pool-free paths inline when
    `n_threads <= 1`; cache thread-pool spin calibration; keep guided banded refinement DP
    with multiple threads (see numbered comments in `patch_tree`).
-8. Spin-then-yield backoff in `refresh::spin_barrier` and the thread-pool busy waits, so
-   the per-row-synchronised parallel profile DP does not collapse when its threads are
-   descheduled (oversubscription, SMT siblings, other load).
+8. (patch 12 in `patch_tree`) Spin-then-yield backoff in `refresh::spin_barrier`, the
+   thread-pool busy waits and the MSTPrim worker sync, so the per-row-synchronised parallel
+   profile DP and guide-tree construction do not collapse when their threads are descheduled
+   (oversubscription, SMT siblings, other load).
 """
 
 from __future__ import annotations
@@ -598,8 +599,9 @@ static inline uint64_t read_xcr0()
     #     than CPUs, e.g. T DP threads + the spinning caller, or other load on the machine) every
     #     waiter burns its full timeslice per row: a 375-seq x 7.6 kaa family went from 1.7 s to
     #     ~90 s with 16 threads on 8 CPUs. After SPIN_BACKOFF_PAUSES pauses we call
-    #     std::this_thread::yield() so the lagging thread can run. `noop()` itself is unchanged
-    #     because the busy-tick calibration loop depends on it.
+    #     std::this_thread::yield() so the lagging thread can run (2048 pauses is roughly
+    #     5-100 us depending on the CPU's pause latency). `noop()` itself is unchanged because
+    #     the busy-tick calibration loop depends on it.
     utils_h = dst / "libs/refresh/active_thread_pool/lib/utils.h"
     replace_exact(
         utils_h,
@@ -678,6 +680,25 @@ static inline uint64_t read_xcr0()
 \t\t\t\t\t\tbo.pause();
 \t\t\t\t\t}""",
     )
+    # MSTPrim (default guide tree) synchronises its n_threads workers once per added sequence
+    # with a bare `while (flag) ;` spin (no pause, no yield): same treatment.
+    mst_path = dst / "src/tree/MSTPrim.cpp"
+    mst_txt = mst_path.read_text(encoding="utf-8")
+    if "spin_backoff" not in mst_txt:
+        mst_spin = re.compile(
+            r"\n(\t+)while \(b_flag0\.test\(memory_order_relaxed\) == flag_value\)\n\t+;"
+        )
+        mst_txt, n_sub = mst_spin.subn(
+            lambda m: (
+                f"\n{m.group(1)}{{\n{m.group(1)}\trefresh::utils::spin_backoff bo;\n"
+                f"{m.group(1)}\twhile (b_flag0.test(memory_order_relaxed) == flag_value)\n"
+                f"{m.group(1)}\t\tbo.pause();\n{m.group(1)}}}"
+            ),
+            mst_txt,
+        )
+        if n_sub != 3:
+            raise RuntimeError(f"Expected 3 MSTPrim spin loops, found {n_sub}")
+        mst_path.write_text(mst_txt, encoding="utf-8")
 
 
 def main() -> None:

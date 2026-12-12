@@ -321,13 +321,16 @@ uint32_t physical_cores_in_affinity() {
 // Upper bound on threads used *inside one FAMSA job*. FAMSA's parallel profile DP synchronises
 // all its threads on every DP row, so threads sharing a core via SMT (or time-sliced on an
 // oversubscribed CPU) slow the whole job down. Defaults to physical cores in the affinity mask;
-// FAMSAD_JOB_THREAD_CAP=<n> overrides it (0 = no cap). Single-threaded batch jobs are not capped.
+// FAMSAD_JOB_THREAD_CAP=<n> overrides it (0 = no cap). Not applied to barrier-free work
+// (OP_DISTANCES, the --addfragments worker pool, the batch pool of single-threaded jobs).
+// The cap is per job: concurrent socket clients can still oversubscribe the machine.
 uint32_t job_thread_cap() {
     static const uint32_t cap = [] {
         if (const char* env = std::getenv("FAMSAD_JOB_THREAD_CAP"); env != nullptr && *env != '\0') {
             char* end = nullptr;
+            errno = 0;
             unsigned long v = std::strtoul(env, &end, 10);
-            if (end != env && *end == '\0') {
+            if (env[0] >= '0' && env[0] <= '9' && end != env && *end == '\0' && errno == 0) {
                 return v == 0 ? std::numeric_limits<uint32_t>::max()
                               : static_cast<uint32_t>(std::min<unsigned long>(v, UINT32_MAX));
             }
@@ -355,12 +358,21 @@ const char* simd_name(instruction_set_t isa) {
     return "UNKNOWN";
 }
 
-CParams build_cparams(const WireAlignParams& wp, uint32_t default_threads_if_zero = 1) {
+uint32_t requested_threads(const WireAlignParams& wp, uint32_t default_threads_if_zero) {
+    return wp.n_threads > 0 ? wp.n_threads : default_threads_if_zero;
+}
+
+CParams build_cparams(
+    const WireAlignParams& wp,
+    uint32_t default_threads_if_zero = 1,
+    bool apply_job_thread_cap = true) {
     CParams params;
     params.verbose_mode = false;
     params.very_verbose_mode = false;
-    params.n_threads = std::min<uint32_t>(
-        wp.n_threads > 0 ? wp.n_threads : default_threads_if_zero, job_thread_cap());
+    params.n_threads = requested_threads(wp, default_threads_if_zero);
+    if (apply_job_thread_cap) {
+        params.n_threads = std::min<uint32_t>(params.n_threads, job_thread_cap());
+    }
 
     switch (wp.gt_method) {
         case 0: params.gt_method = GT::MST_Prim; break;
@@ -807,7 +819,7 @@ OwnedMatrix execute_add_fragments(
     };
 
     const uint32_t worker_cnt = std::min<uint32_t>(
-        std::max<uint32_t>(1u, famsa.params.n_threads), n_new);
+        std::max<uint32_t>(1u, requested_threads(wp, 1)), n_new);
     if (worker_cnt <= 1 || n_new <= 1) {
         for (uint32_t k = 0; k < n_new; ++k) {
             align_one_fragment(k);
@@ -1466,7 +1478,8 @@ void execute_op_distances(ByteReader& r, ByteWriter& w) {
         return;
     }
 
-    CParams cparams = build_cparams(wp, default_hw_threads());
+    // Lock-free row cursor, no per-row barrier: SMT threads help here, so no job thread cap.
+    CParams cparams = build_cparams(wp, default_hw_threads(), /*apply_job_thread_cap=*/false);
     CFAMSA famsa(cparams);
 
     std::vector<CSequence> seqvec;
