@@ -24,6 +24,8 @@ Patches applied:
    thread-pool busy waits and the MSTPrim worker sync, so the per-row-synchronised parallel
    profile DP and guide-tree construction do not collapse when their threads are descheduled
    (oversubscription, SMT siblings, other load).
+9. (patch 13) Fix an uninitialised read in `CProfile::CalculateTotalScore` that made
+   refinement results depend on leftover heap contents (upstream PR refresh-bio/FAMSA#67).
 """
 
 from __future__ import annotations
@@ -699,6 +701,22 @@ static inline uint64_t read_xcr0()
         if n_sub != 3:
             raise RuntimeError(f"Expected 3 MSTPrim spin loops, found {n_sub}")
         mst_path.write_text(mst_txt, encoding="utf-8")
+
+    # 13. profile.cpp CalculateTotalScore: the length-2 gap step read gap_matrix[1], whose rows
+    #     are only zeroed when length-1 gaps occur (gap_len_active[1]). Otherwise it read stale
+    #     heap data, so refinement (which keeps/rejects candidates by total_score) could give
+    #     different alignments for the same input depending on earlier jobs in the process.
+    #     gap_ranges[1] is always set (gap_matrix[1] or 0). Upstream PR refresh-bio/FAMSA#67.
+    replace_exact(
+        dst / "src/core/profile.cpp",
+        "\t\t\tgap_ranges[2][i] = gap_matrix[1][i] + gap_matrix[1][i + 1] + gap_matrix[2][i];",
+        "\t\t\tgap_ranges[2][i] = gap_ranges[1][i] + gap_ranges[1][i + 1] + gap_matrix[2][i];",
+    )
+    replace_exact(
+        dst / "src/core/profile.cpp",
+        "\t\t\tgap_ranges[2][i] = gap_matrix[1][i] + gap_matrix[1][i + 1];",
+        "\t\t\tgap_ranges[2][i] = gap_ranges[1][i] + gap_ranges[1][i + 1];",
+    )
 
 
 def main() -> None:
