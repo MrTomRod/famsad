@@ -177,3 +177,5 @@ FAMSAD_SOCKET=/tmp/famsad.sock cargo test
 ```
 
 Binary lookup order when `FAMSAD_SOCKET` is unset: `FAMSAD_BIN` $\to$ `./bin/famsad` $\to$ `famsad` on `PATH`.
+
+**Threads per job:** FAMSA's parallel profile DP synchronises its threads on every DP row, so it slows down when its threads share cores via SMT. The server therefore caps the threads used *inside one job* at the number of physical cores in its CPU affinity mask. Batches still run that many single-threaded jobs side by side, one per requested thread. Set `FAMSAD_JOB_THREAD_CAP=<n>` in the server's environment to override the cap (`0` = no cap).

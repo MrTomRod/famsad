@@ -63,7 +63,7 @@ All multi-byte integers and IEEE-754 floats are **little-endian**.
 
 | Offset | Size | Type | Description |
 |---:|---:|---|---|
-| `0` | `4` | `u32` | `n_threads` (`0` = server auto/1; `>= 1` = threads for this call) |
+| `0` | `4` | `u32` | `n_threads` (`0` = server auto/1; `>= 1` = threads for this call; the server may cap it, e.g. at physical cores) |
 | `4` | `1` | `u8` | `gt_method`: `0` = `MST_Prim` (`sl`, default), `1` = `SLINK`, `2` = `UPGMA`, `3` = `NJ` |
 | `5` | `1` | `u8` | `gt_heuristic`: `0` = `None` (default), `1` = `Medoid` (`ClusterTree`), `2` = `PartTree` |
 | `6` | `1` | `u8` | `refine_mode`: `0` = `Auto` (default, `<= thr_refinement`), `1` = `Off`, `2` = `On` |
@@ -146,7 +146,7 @@ data:   [u8; n_rows * n_cols]   // row-major ASCII bytes, '-' (0x2D) for gaps
     - `reserved: [u8; 3]`
     - `job_payload_len: u32`
     - `job_payload: [u8; job_payload_len]`
-- **Scheduling:** Estimates cost per job (`N * L_max^2`), executes stragglers (`cost > total_cost / T`) sequentially with `T` internal FAMSA2 threads, and executes remaining jobs across a `T`-worker pool with `1` internal thread each.
+- **Scheduling:** Estimates cost per job (`N * L_max^2`), executes stragglers (`cost > total_cost / T`) sequentially with `T` internal FAMSA2 threads (capped by the server, see the reference server's `FAMSAD_JOB_THREAD_CAP`), and executes remaining jobs across a `T`-worker pool with `1` internal thread each.
 - **Response:**
   - `n_jobs: u32`
   - `matrices: [Matrix; n_jobs]` (in original `0..n_jobs` order).

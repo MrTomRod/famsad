@@ -9,6 +9,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -23,12 +24,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -278,9 +281,61 @@ void write_matrix(ByteWriter& w, const OwnedMatrix& m) {
     }
 }
 
+// Logical CPUs this process may run on (affinity mask, falls back to hardware_concurrency).
 uint32_t default_hw_threads() {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (::sched_getaffinity(0, sizeof(set), &set) == 0) {
+        int c = CPU_COUNT(&set);
+        if (c > 0) {
+            return static_cast<uint32_t>(c);
+        }
+    }
     unsigned int hc = std::thread::hardware_concurrency();
     return hc > 0 ? hc : 1u;
+}
+
+// Physical cores in the affinity mask (SMT siblings counted once).
+uint32_t physical_cores_in_affinity() {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (::sched_getaffinity(0, sizeof(set), &set) != 0) {
+        return default_hw_threads();
+    }
+    std::set<std::string> cores;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &set)) {
+            continue;
+        }
+        std::ifstream f(
+            "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list");
+        std::string siblings;
+        if (!(f >> siblings)) {
+            siblings = "cpu" + std::to_string(cpu);
+        }
+        cores.insert(siblings);
+    }
+    return cores.empty() ? default_hw_threads() : static_cast<uint32_t>(cores.size());
+}
+
+// Upper bound on threads used *inside one FAMSA job*. FAMSA's parallel profile DP synchronises
+// all its threads on every DP row, so threads sharing a core via SMT (or time-sliced on an
+// oversubscribed CPU) slow the whole job down. Defaults to physical cores in the affinity mask;
+// FAMSAD_JOB_THREAD_CAP=<n> overrides it (0 = no cap). Single-threaded batch jobs are not capped.
+uint32_t job_thread_cap() {
+    static const uint32_t cap = [] {
+        if (const char* env = std::getenv("FAMSAD_JOB_THREAD_CAP"); env != nullptr && *env != '\0') {
+            char* end = nullptr;
+            unsigned long v = std::strtoul(env, &end, 10);
+            if (end != env && *end == '\0') {
+                return v == 0 ? std::numeric_limits<uint32_t>::max()
+                              : static_cast<uint32_t>(std::min<unsigned long>(v, UINT32_MAX));
+            }
+            std::fprintf(stderr, "famsad: ignoring invalid FAMSAD_JOB_THREAD_CAP=%s\n", env);
+        }
+        return std::max<uint32_t>(1u, physical_cores_in_affinity());
+    }();
+    return cap;
 }
 
 const char* simd_name(instruction_set_t isa) {
@@ -304,7 +359,8 @@ CParams build_cparams(const WireAlignParams& wp, uint32_t default_threads_if_zer
     CParams params;
     params.verbose_mode = false;
     params.very_verbose_mode = false;
-    params.n_threads = wp.n_threads > 0 ? wp.n_threads : default_threads_if_zero;
+    params.n_threads = std::min<uint32_t>(
+        wp.n_threads > 0 ? wp.n_threads : default_threads_if_zero, job_thread_cap());
 
     switch (wp.gt_method) {
         case 0: params.gt_method = GT::MST_Prim; break;

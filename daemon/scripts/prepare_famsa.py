@@ -17,6 +17,12 @@ Patches applied:
 5. Add default constructors to `refresh::memory_monotonic_*` and `NewickParser`.
 6. Remove misplaced `alignas(...)` qualifiers on local SIMD variables in
    `lcsbp_avx2_intr.h` and `lcsbp_avx512_intr.h` for GCC 15/16 compatibility.
+7. Harden runtime CPUID/XCR0 SIMD detection; run thread-pool-free paths inline when
+   `n_threads <= 1`; cache thread-pool spin calibration; keep guided banded refinement DP
+   with multiple threads (see numbered comments in `patch_tree`).
+8. Spin-then-yield backoff in `refresh::spin_barrier` and the thread-pool busy waits, so
+   the per-row-synchronised parallel profile DP does not collapse when its threads are
+   descheduled (oversubscription, SMT siblings, other load).
 """
 
 from __future__ import annotations
@@ -584,6 +590,94 @@ static inline uint64_t read_xcr0()
 \t}""",
         )
         mst_path.write_text(mst_txt, encoding="utf-8")
+
+    # 12. Spin-then-yield backoff for unbounded spin waits. Upstream spin_barrier (synchronised
+    #     on every DP row in CProfile::ParAlign*), active_thread_pool_state::busy_wait (caller
+    #     waiting for launched DP tasks) and the worker code-loading wait only issue `pause` and
+    #     never give up the CPU. When the waited-on thread is descheduled (more runnable threads
+    #     than CPUs, e.g. T DP threads + the spinning caller, or other load on the machine) every
+    #     waiter burns its full timeslice per row: a 375-seq x 7.6 kaa family went from 1.7 s to
+    #     ~90 s with 16 threads on 8 CPUs. After SPIN_BACKOFF_PAUSES pauses we call
+    #     std::this_thread::yield() so the lagging thread can run. `noop()` itself is unchanged
+    #     because the busy-tick calibration loop depends on it.
+    utils_h = dst / "libs/refresh/active_thread_pool/lib/utils.h"
+    replace_exact(
+        utils_h,
+        "#include <atomic>\n#include <cinttypes>\n",
+        "#include <atomic>\n#include <cinttypes>\n#include <thread>\n",
+    )
+    replace_exact(
+        utils_h,
+        "\t\t\t//\t\t\t_mm_pause();\n#endif\n\t\t}\n\t}\n",
+        """\t\t\t//\t\t\t_mm_pause();
+#endif
+\t\t}
+
+\t\t// famsad: spin briefly, then yield the CPU on every further iteration.
+\t\tclass spin_backoff
+\t\t{
+\t\t\tstatic constexpr uint32_t SPIN_BACKOFF_PAUSES = 2048;
+\t\t\tuint32_t n = 0;
+\t\tpublic:
+\t\t\tinline void pause()
+\t\t\t{
+\t\t\t\tif (n < SPIN_BACKOFF_PAUSES)
+\t\t\t\t{
+\t\t\t\t\t++n;
+\t\t\t\t\tnoop();
+\t\t\t\t}
+\t\t\t\telse
+\t\t\t\t\tstd::this_thread::yield();
+\t\t\t}
+\t\t};
+\t}
+""",
+    )
+    replace_exact(
+        utils_h,
+        """            else 
+            {
+\t\t\t\twhile (generation.load(std::memory_order_acquire) == gen)
+\t\t\t\t\tutils::noop();
+            }""",
+        """            else 
+            {
+\t\t\t\tutils::spin_backoff bo;
+\t\t\t\twhile (generation.load(std::memory_order_acquire) == gen)
+\t\t\t\t\tbo.pause();
+            }""",
+    )
+    replace_exact(
+        utils_h,
+        """            int64_t gen = generation.load(std::memory_order_acquire);
+            while (generation.load(std::memory_order_acquire) == gen)
+\t\t\t\tutils::noop();""",
+        """            int64_t gen = generation.load(std::memory_order_acquire);
+\t\t\tutils::spin_backoff bo;
+            while (generation.load(std::memory_order_acquire) == gen)
+\t\t\t\tbo.pause();""",
+    )
+    atp_h = dst / "libs/refresh/active_thread_pool/lib/active_thread_pool.h"
+    replace_exact(
+        atp_h,
+        """\t\t\twhile (no_working.load() != 0) [[likely]]
+\t\t\t\trefresh::utils::noop();""",
+        """\t\t\trefresh::utils::spin_backoff bo;
+\t\t\twhile (no_working.load() != 0) [[likely]]
+\t\t\t\tbo.pause();""",
+    )
+    replace_exact(
+        atp_h,
+        """\t\t\t\t\twhile (my_state.load() != thread_state_working)
+\t\t\t\t\t{
+\t\t\t\t\t\tutils::noop();
+\t\t\t\t\t}""",
+        """\t\t\t\t\tutils::spin_backoff bo;
+\t\t\t\t\twhile (my_state.load() != thread_state_working)
+\t\t\t\t\t{
+\t\t\t\t\t\tbo.pause();
+\t\t\t\t\t}""",
+    )
 
 
 def main() -> None:
