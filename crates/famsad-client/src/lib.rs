@@ -32,6 +32,8 @@ pub const DEFAULT_MAX_ROWS: usize = 4_096;
 pub const DEFAULT_MAX_RESIDUE_LEN: usize = 50_000;
 
 const MAGIC: [u8; 4] = *b"FMS1";
+const MAX_FRAME_LEN: usize = 1024 * 1024 * 1024; // 1 GiB frame guard
+const MAX_IDLE_CONNS: usize = 64;
 
 const OP_PING: u8 = 0x01;
 const OP_ALIGN: u8 = 0x02;
@@ -43,6 +45,8 @@ const OP_DISTANCES: u8 = 0x07;
 const OP_GUIDE_TREE: u8 = 0x08;
 
 const STATUS_OK: u8 = 0x00;
+const STATUS_INVALID_ARGUMENT: u8 = 0x01;
+const STATUS_INTERNAL_ERROR: u8 = 0x03;
 
 const FLAG_KEEP_DUPLICATES: u32 = 0x01;
 const FLAG_NEUTRAL_X: u32 = 0x02;
@@ -97,6 +101,11 @@ impl AlignedMatrix {
     /// Return aligned row `r` as a byte slice of length `n_cols`.
     #[inline]
     pub fn row(&self, r: usize) -> &[u8] {
+        assert!(
+            r < self.n_rows,
+            "row index {r} out of bounds for n_rows={}",
+            self.n_rows
+        );
         let start = r * self.n_cols;
         &self.data[start..start + self.n_cols]
     }
@@ -380,6 +389,11 @@ impl<'a> MatrixRef<'a> {
 
     #[inline]
     pub fn row(&self, r: usize) -> &'a [u8] {
+        assert!(
+            r < self.n_rows,
+            "row index {r} out of bounds for n_rows={}",
+            self.n_rows
+        );
         let start = r * self.n_cols;
         &self.data[start..start + self.n_cols]
     }
@@ -453,11 +467,9 @@ enum RawConn {
 
 impl Drop for RawConn {
     fn drop(&mut self) {
-        if let Self::Stdio { child, stdin, .. } = self {
-            let _ = stdin.flush();
-            // Replace stdin by closing via child wait after EOF:
-            // Dropping ChildStdin happens right after Drop, but wait avoids zombies!
-            // To close ChildStdin before waiting, we send nothing; kill/wait non-blocking or reap.
+        if let Self::Stdio { child, .. } = self {
+            // Kill and reap immediately without flushing buffered stdin so Drop can never
+            // block on a full kernel pipe buffer.
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -511,7 +523,18 @@ impl RawConn {
         })
     }
 
-    fn roundtrip(&mut self, op: u8, req_id: u32, payload: &[u8]) -> Result<Vec<u8>, io::Error> {
+    fn roundtrip(
+        &mut self,
+        op: u8,
+        req_id: u32,
+        payload: &[u8],
+    ) -> Result<Result<Vec<u8>, String>, io::Error> {
+        if payload.len() > MAX_FRAME_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "payload exceeds 1 GiB FMS1 frame limit",
+            ));
+        }
         let plen = u32::try_from(payload.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "payload exceeds u32"))?;
 
@@ -541,7 +564,10 @@ impl RawConn {
         }
     }
 
-    fn read_response<R: Read>(reader: &mut R, expected_req_id: u32) -> Result<Vec<u8>, io::Error> {
+    fn read_response<R: Read>(
+        reader: &mut R,
+        expected_req_id: u32,
+    ) -> Result<Result<Vec<u8>, String>, io::Error> {
         let mut rhdr = [0u8; 16];
         reader.read_exact(&mut rhdr)?;
         if rhdr[0..4] != MAGIC {
@@ -559,15 +585,25 @@ impl RawConn {
                 format!("mismatched req_id from famsad: got {got_id}, expected {expected_req_id}"),
             ));
         }
+        if rlen > MAX_FRAME_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("famsad response length {rlen} exceeds MAX_FRAME_LEN"),
+            ));
+        }
         let mut body = vec![0u8; rlen];
         if rlen > 0 {
             reader.read_exact(&mut body)?;
         }
-        if status != STATUS_OK {
-            let msg = String::from_utf8_lossy(&body).into_owned();
-            return Err(io::Error::other(format!("famsad error (status {status}): {msg}")));
+        if status == STATUS_OK {
+            return Ok(Ok(body));
         }
-        Ok(body)
+        let msg = String::from_utf8_lossy(&body).into_owned();
+        if status == STATUS_INVALID_ARGUMENT || status == STATUS_INTERNAL_ERROR {
+            // Stream framing remains completely synchronized; connection may be reused.
+            return Ok(Err(format!("famsad error (status {status}): {msg}")));
+        }
+        Err(io::Error::other(format!("famsad protocol error (status {status}): {msg}")))
     }
 }
 
@@ -577,43 +613,57 @@ struct ConnPool {
     next_id: AtomicU32,
 }
 
-#[derive(PartialEq, Eq)]
-struct AutoPoolKey {
-    socket_env: Option<String>,
-    bin_env: Option<String>,
+impl ConnPool {
+    fn pop_idle(&self) -> Option<RawConn> {
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pop()
+    }
+
+    fn push_idle(&self, conn: RawConn) {
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < MAX_IDLE_CONNS {
+            guard.push(conn);
+        }
+    }
 }
 
 struct SharedAutoEntry {
-    key: AutoPoolKey,
+    transport: FamsadTransport,
     pool: Arc<ConnPool>,
     version: Arc<OnceLock<&'static str>>,
 }
 
-/// Return a process-wide shared `(ConnPool, cached_version)` for `FamsadTransport::Auto`,
-/// keyed by `(FAMSAD_SOCKET, FAMSAD_BIN)`.
-///
-/// This guarantees that even if a caller constructs and drops `FamsadBackend::new()`
-/// repeatedly across pipeline stages, the underlying `famsad --stdio` worker process
-/// is spawned once and kept warm for the lifetime of the host process.
-fn shared_auto_pool() -> (Arc<ConnPool>, Arc<OnceLock<&'static str>>) {
+fn resolve_auto_transport() -> FamsadTransport {
+    if let Ok(sock) = env::var("FAMSAD_SOCKET") {
+        if !sock.is_empty() {
+            return FamsadTransport::UnixSocket(PathBuf::from(sock));
+        }
+    }
+    FamsadTransport::Stdio(resolve_default_bin())
+}
+
+/// Return a process-wide shared `(FamsadTransport, ConnPool, cached_version)` keyed by
+/// the resolved concrete transport (`UnixSocket` or `Stdio` binary path).
+fn shared_auto_pool() -> (FamsadTransport, Arc<ConnPool>, Arc<OnceLock<&'static str>>) {
     static REGISTRY: OnceLock<Mutex<Vec<SharedAutoEntry>>> = OnceLock::new();
-    let key = AutoPoolKey {
-        socket_env: env::var("FAMSAD_SOCKET").ok().filter(|s| !s.is_empty()),
-        bin_env: env::var("FAMSAD_BIN").ok().filter(|s| !s.is_empty()),
-    };
+    let transport = resolve_auto_transport();
     let mtx = REGISTRY.get_or_init(|| Mutex::new(Vec::new()));
     let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = guard.iter().find(|e| e.key == key) {
-        return (Arc::clone(&entry.pool), Arc::clone(&entry.version));
+    if let Some(entry) = guard.iter().find(|e| e.transport == transport) {
+        return (
+            transport,
+            Arc::clone(&entry.pool),
+            Arc::clone(&entry.version),
+        );
     }
     let pool = Arc::new(ConnPool::default());
     let version = Arc::new(OnceLock::new());
     guard.push(SharedAutoEntry {
-        key,
+        transport: transport.clone(),
         pool: Arc::clone(&pool),
         version: Arc::clone(&version),
     });
-    (pool, version)
+    (transport, pool, version)
 }
 
 fn resolve_default_bin() -> PathBuf {
@@ -677,9 +727,9 @@ impl FamsadBackend {
     /// Automatically shares a process-wide persistent worker pool so constructing
     /// `FamsadBackend::new()` repeatedly never cold-spawns or kills `famsad`.
     pub fn new() -> Self {
-        let (pool, cached_version) = shared_auto_pool();
+        let (transport, pool, cached_version) = shared_auto_pool();
         Self {
-            transport: FamsadTransport::Auto,
+            transport,
             options: AlignOptions::default(),
             threads: 1,
             max_rows: DEFAULT_MAX_ROWS,
@@ -745,44 +795,38 @@ impl FamsadBackend {
         &self.options
     }
 
+    fn threads_u32(&self) -> u32 {
+        u32::try_from(self.threads).unwrap_or(u32::MAX)
+    }
+
     fn open_fresh_conn(&self) -> Result<RawConn, AlignError> {
         match &self.transport {
             FamsadTransport::UnixSocket(p) => RawConn::connect_socket(p),
             FamsadTransport::Stdio(p) => RawConn::spawn_stdio(p),
-            FamsadTransport::Auto => {
-                if let Ok(sock) = env::var("FAMSAD_SOCKET") {
-                    if !sock.is_empty() {
-                        return RawConn::connect_socket(Path::new(&sock));
-                    }
-                }
-                RawConn::spawn_stdio(&resolve_default_bin())
-            }
+            FamsadTransport::Auto => match resolve_auto_transport() {
+                FamsadTransport::UnixSocket(p) => RawConn::connect_socket(&p),
+                FamsadTransport::Stdio(p) => RawConn::spawn_stdio(&p),
+                FamsadTransport::Auto => unreachable!(),
+            },
         }
     }
 
     fn request(&self, op: u8, payload: &[u8]) -> Result<Vec<u8>, AlignError> {
         let req_id = self.pool.next_id.fetch_add(1, Ordering::Relaxed);
 
-        let popped = {
-            let mut guard = self
-                .pool
-                .idle
-                .lock()
-                .map_err(|_| AlignError::BackendError("famsad connection pool poisoned".into()))?;
-            guard.pop()
-        };
-
-        let (mut conn, was_reused) = match popped {
+        let (mut conn, was_reused) = match self.pool.pop_idle() {
             Some(c) => (c, true),
             None => (self.open_fresh_conn()?, false),
         };
 
         match conn.roundtrip(op, req_id, payload) {
-            Ok(resp) => {
-                if let Ok(mut guard) = self.pool.idle.lock() {
-                    guard.push(conn);
-                }
+            Ok(Ok(resp)) => {
+                self.pool.push_idle(conn);
                 Ok(resp)
+            }
+            Ok(Err(app_err)) => {
+                self.pool.push_idle(conn);
+                Err(AlignError::BackendError(app_err))
             }
             Err(err)
                 if was_reused
@@ -793,15 +837,20 @@ impl FamsadBackend {
                             | io::ErrorKind::ConnectionReset
                     ) =>
             {
+                drop(conn);
                 // Reconnect once if an idle connection was closed externally.
                 let mut fresh = self.open_fresh_conn()?;
-                let resp = fresh
-                    .roundtrip(op, req_id, payload)
-                    .map_err(|e| AlignError::BackendError(e.to_string()))?;
-                if let Ok(mut guard) = self.pool.idle.lock() {
-                    guard.push(fresh);
+                match fresh.roundtrip(op, req_id, payload) {
+                    Ok(Ok(resp)) => {
+                        self.pool.push_idle(fresh);
+                        Ok(resp)
+                    }
+                    Ok(Err(app_err)) => {
+                        self.pool.push_idle(fresh);
+                        Err(AlignError::BackendError(app_err))
+                    }
+                    Err(e) => Err(AlignError::BackendError(e.to_string())),
                 }
-                Ok(resp)
             }
             Err(err) => Err(AlignError::BackendError(err.to_string())),
         }
@@ -829,8 +878,15 @@ impl FamsadBackend {
                     max: self.max_residue_len,
                 });
             }
-            if seq.contains(&b'-') {
-                return Err(AlignError::GapInInput { row });
+            for &b in *seq {
+                if b == b'-' {
+                    return Err(AlignError::GapInInput { row });
+                }
+                if !(0x21..=0x7E).contains(&b) {
+                    return Err(AlignError::BackendError(format!(
+                        "sequence at row {row} contains invalid non-printable/non-ASCII byte (0x{b:02X})"
+                    )));
+                }
             }
         }
         Ok(())
@@ -863,6 +919,7 @@ impl FamsadBackend {
         if self.threads == 0 {
             return Err(AlignError::InvalidThreads { threads: 0 });
         }
+        validate_matrix_ref(MatrixRef::from(base))?;
         let total_rows = base.n_rows + new_seqs.len();
         if total_rows > self.max_rows {
             return Err(AlignError::TooManySequences {
@@ -886,7 +943,7 @@ impl FamsadBackend {
         let mut payload = Vec::new();
         encode_add_payload(
             &self.options,
-            self.threads as u32,
+            self.threads_u32(),
             base,
             new_seqs,
             use_fragments,
@@ -907,6 +964,8 @@ impl FamsadBackend {
         if self.threads == 0 {
             return Err(AlignError::InvalidThreads { threads: 0 });
         }
+        validate_matrix_ref(MatrixRef::from(profile1))?;
+        validate_matrix_ref(MatrixRef::from(profile2))?;
         let total = profile1.n_rows + profile2.n_rows;
         if total > self.max_rows {
             return Err(AlignError::TooManySequences {
@@ -914,10 +973,22 @@ impl FamsadBackend {
                 max: self.max_rows,
             });
         }
+        for r in 0..profile1.n_rows {
+            if !profile1.row(r).iter().any(|&b| b != b'-') {
+                return Err(AlignError::EmptySequence { row: r });
+            }
+        }
+        for r in 0..profile2.n_rows {
+            if !profile2.row(r).iter().any(|&b| b != b'-') {
+                return Err(AlignError::EmptySequence {
+                    row: profile1.n_rows + r,
+                });
+            }
+        }
         let mut payload = Vec::new();
         encode_align_profiles_payload(
             &self.options,
-            self.threads as u32,
+            self.threads_u32(),
             profile1,
             profile2,
             &mut payload,
@@ -939,10 +1010,21 @@ impl FamsadBackend {
         if self.threads == 0 {
             return Err(AlignError::InvalidThreads { threads: 0 });
         }
+        validate_matrix_ref(MatrixRef::from(msa))?;
+        let out_rows = clean_opts
+            .keep_rows
+            .as_ref()
+            .map_or(msa.n_rows, Vec::len);
+        if out_rows > self.max_rows {
+            return Err(AlignError::TooManySequences {
+                count: out_rows,
+                max: self.max_rows,
+            });
+        }
         let mut payload = Vec::new();
         encode_clean_msa_payload(
             &self.options,
-            self.threads as u32,
+            self.threads_u32(),
             msa,
             clean_opts,
             &mut payload,
@@ -963,7 +1045,7 @@ impl FamsadBackend {
             return Ok(Vec::new());
         }
         let mut payload = Vec::new();
-        self.options.write_into(self.threads as u32, &mut payload);
+        self.options.write_into(self.threads_u32(), &mut payload);
         payload.push(u8::from(as_pid));
         payload.extend_from_slice(&[0u8; 3]);
         encode_seq_list(seqs, &mut payload)?;
@@ -999,7 +1081,7 @@ impl FamsadBackend {
             return Ok(String::new());
         }
         let mut payload = Vec::new();
-        self.options.write_into(self.threads as u32, &mut payload);
+        self.options.write_into(self.threads_u32(), &mut payload);
         encode_seq_list(seqs, &mut payload)?;
 
         let resp = self.request(OP_GUIDE_TREE, &payload)?;
@@ -1021,12 +1103,21 @@ impl AlignerBackend for FamsadBackend {
     }
 
     fn version(&self) -> &'static str {
-        self.cached_version.get_or_init(|| {
-            match self.ping() {
-                Ok(info) => Box::leak(info.famsa_version.into_boxed_str()),
-                Err(_) => "2.5.2",
+        if let Some(&v) = self.cached_version.get() {
+            return v;
+        }
+        match self.ping() {
+            Ok(info) => {
+                let leaked: &'static str = if info.famsa_version == "2.5.2" {
+                    "2.5.2"
+                } else {
+                    Box::leak(info.famsa_version.into_boxed_str())
+                };
+                let _ = self.cached_version.set(leaked);
+                leaked
             }
-        })
+            Err(_) => "2.5.2",
+        }
     }
 
     fn align_sequences(&self, seqs: &[&[u8]]) -> Result<AlignedMatrix, AlignError> {
@@ -1049,7 +1140,7 @@ impl AlignerBackend for FamsadBackend {
         }
 
         let mut payload = Vec::new();
-        encode_align_payload(&self.options, self.threads as u32, seqs, &mut payload)?;
+        encode_align_payload(&self.options, self.threads_u32(), seqs, &mut payload)?;
         let resp = self.request(OP_ALIGN, &payload)?;
         let mut pos = 0usize;
         decode_matrix(&resp, &mut pos)
@@ -1093,7 +1184,8 @@ where
 
     let check_backend = backend.clone().with_threads(1);
     let mut payload = Vec::new();
-    payload.extend_from_slice(&(n_threads as u32).to_le_bytes());
+    let nt32 = u32::try_from(n_threads).unwrap_or(u32::MAX);
+    payload.extend_from_slice(&nt32.to_le_bytes());
     let n_jobs = u32::try_from(groups.len())
         .map_err(|_| AlignError::BackendError("too many groups in batch".into()))?;
     payload.extend_from_slice(&n_jobs.to_le_bytes());
@@ -1171,7 +1263,8 @@ where
     let check_backend = backend.clone().with_threads(1);
 
     let mut payload = Vec::new();
-    payload.extend_from_slice(&(n_threads as u32).to_le_bytes());
+    let nt32 = u32::try_from(n_threads).unwrap_or(u32::MAX);
+    payload.extend_from_slice(&nt32.to_le_bytes());
     let n_jobs = u32::try_from(jobs.len())
         .map_err(|_| AlignError::BackendError("too many jobs in batch".into()))?;
     payload.extend_from_slice(&n_jobs.to_le_bytes());
@@ -1189,17 +1282,13 @@ where
                 write_batch_entry(OP_ALIGN, &job_buf, &mut payload)?;
             }
             AlignBatchJobRef::AddToBase { base, new_seqs } => {
+                validate_matrix_ref(*base)?;
                 let total = base.n_rows + new_seqs.len();
                 if total > check_backend.max_rows() {
                     return Err(AlignError::TooManySequences {
                         count: total,
                         max: check_backend.max_rows(),
                     });
-                }
-                if base.data.len() != base.n_rows.saturating_mul(base.n_cols) {
-                    return Err(AlignError::BackendError(
-                        "corrupt MatrixRef dimensions".to_string(),
-                    ));
                 }
                 for r in 0..base.n_rows {
                     if !base.row(r).iter().any(|&b| b != b'-') {
@@ -1221,12 +1310,26 @@ where
                 write_batch_entry(OP_ADD, &job_buf, &mut payload)?;
             }
             AlignBatchJobRef::AlignProfiles { profile1, profile2 } => {
+                validate_matrix_ref(*profile1)?;
+                validate_matrix_ref(*profile2)?;
                 let total = profile1.n_rows + profile2.n_rows;
                 if total > check_backend.max_rows() {
                     return Err(AlignError::TooManySequences {
                         count: total,
                         max: check_backend.max_rows(),
                     });
+                }
+                for r in 0..profile1.n_rows {
+                    if !profile1.row(r).iter().any(|&b| b != b'-') {
+                        return Err(AlignError::EmptySequence { row: r });
+                    }
+                }
+                for r in 0..profile2.n_rows {
+                    if !profile2.row(r).iter().any(|&b| b != b'-') {
+                        return Err(AlignError::EmptySequence {
+                            row: profile1.n_rows + r,
+                        });
+                    }
                 }
                 encode_align_profiles_payload_ref(
                     backend.options(),
@@ -1238,6 +1341,14 @@ where
                 write_batch_entry(OP_ALIGN_PROFILES, &job_buf, &mut payload)?;
             }
             AlignBatchJobRef::CleanMsa { msa, options } => {
+                validate_matrix_ref(*msa)?;
+                let out_rows = options.keep_rows.as_ref().map_or(msa.n_rows, Vec::len);
+                if out_rows > check_backend.max_rows() {
+                    return Err(AlignError::TooManySequences {
+                        count: out_rows,
+                        max: check_backend.max_rows(),
+                    });
+                }
                 encode_clean_msa_payload_ref(backend.options(), 1, *msa, options, &mut job_buf)?;
                 write_batch_entry(OP_CLEAN_MSA, &job_buf, &mut payload)?;
             }
@@ -1266,8 +1377,19 @@ fn encode_seq_list(seqs: &[&[u8]], out: &mut Vec<u8>) -> Result<(), AlignError> 
     Ok(())
 }
 
-fn encode_matrix_ref(mat: MatrixRef<'_>, out: &mut Vec<u8>) -> Result<(), AlignError> {
-    if mat.data.len() != mat.n_rows.saturating_mul(mat.n_cols) {
+fn validate_matrix_ref(mat: MatrixRef<'_>) -> Result<(), AlignError> {
+    if mat.n_rows == 0 && mat.n_cols != 0 {
+        return Err(AlignError::BackendError(
+            "matrix with 0 rows must have 0 cols".to_string(),
+        ));
+    }
+    let expected = mat.n_rows.checked_mul(mat.n_cols).ok_or_else(|| {
+        AlignError::BackendError(format!(
+            "aligned matrix dimension overflow: {} * {}",
+            mat.n_rows, mat.n_cols
+        ))
+    })?;
+    if mat.data.len() != expected {
         return Err(AlignError::BackendError(format!(
             "corrupt AlignedMatrix: data.len()={} != {}*{}",
             mat.data.len(),
@@ -1275,6 +1397,18 @@ fn encode_matrix_ref(mat: MatrixRef<'_>, out: &mut Vec<u8>) -> Result<(), AlignE
             mat.n_cols
         )));
     }
+    for &b in mat.data {
+        if !(0x21..=0x7E).contains(&b) {
+            return Err(AlignError::BackendError(format!(
+                "aligned matrix contains invalid non-printable/non-ASCII byte (0x{b:02X})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn encode_matrix_ref(mat: MatrixRef<'_>, out: &mut Vec<u8>) -> Result<(), AlignError> {
+    validate_matrix_ref(mat)?;
     let nr = u32::try_from(mat.n_rows)
         .map_err(|_| AlignError::BackendError("matrix n_rows exceeds u32".into()))?;
     let nc = u32::try_from(mat.n_cols)

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,6 +9,10 @@ description = "Permissively licensed (MIT OR Apache-2.0) Python IPC client for f
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT OR Apache-2.0"
+license-files = [
+    "crates/famsad-client/LICENSE-MIT",
+    "crates/famsad-client/LICENSE-APACHE",
+]
 
 [tool.setuptools.packages.find]
 where = ["python"]

@@ -640,3 +640,106 @@ fn global_pool_reuse_zero_clone_batch_ref_and_multithread_refine_determinism() {
         .unwrap();
     assert_eq!(m1, m8, "refinement differed between 1 and 8 threads");
 }
+
+#[test]
+fn review_regressions_zero_lcs_nul_bytes_terminal_gaps_and_zero_cols() {
+    // 1. Disjoint sequences with zero shared amino acids (lcs == 0) across all guide trees
+    //    (SL, SLINK, UPGMA, NJ) and heuristics (None, Medoid, PartTree).
+    let disjoint: &[&[u8]] = &[b"AAAA", b"CCCC", b"GGGG", b"TTTT", b"XXXX", b"WWWW"];
+    for gt in [
+        GuideTreeMethod::Sl,
+        GuideTreeMethod::Slink,
+        GuideTreeMethod::Upgma,
+        GuideTreeMethod::Nj,
+    ] {
+        for heur in [
+            TreeHeuristic::None,
+            TreeHeuristic::Medoid,
+            TreeHeuristic::PartTree,
+        ] {
+            let backend = FamsadBackend::new()
+                .with_stdio_bin(famsad_bin())
+                .with_threads(2)
+                .with_options(AlignOptions {
+                    guide_tree: gt,
+                    tree_heuristic: heur,
+                    medoid_threshold: 2,
+                    refine_mode: RefineMode::On,
+                    n_refinements: 10,
+                    ..AlignOptions::default()
+                });
+            let msa = backend.align_sequences(disjoint).unwrap();
+            assert_eq!(msa.n_rows, disjoint.len());
+            for (i, &orig) in disjoint.iter().enumerate() {
+                assert_eq!(ungap(msa.row(i)), orig);
+            }
+            let nwk = backend.build_tree(disjoint).unwrap();
+            assert!(nwk.ends_with(';'));
+        }
+    }
+
+    // 2. Printable ASCII > 'Z' ('_', '~') preserved verbatim without -32 mangling,
+    //    while NUL (0x00) and control characters are rejected cleanly.
+    let backend = FamsadBackend::new().with_stdio_bin(famsad_bin());
+    let punct = backend
+        .align_sequences(&[b"ACDE_FG~HI", b"ACDE_FG~HK"])
+        .unwrap();
+    assert_eq!(ungap(punct.row(0)), b"ACDE_FG~HI");
+    assert_eq!(ungap(punct.row(1)), b"ACDE_FG~HK");
+    assert!(backend.align_sequences(&[b"A\0C", b"ADC"]).is_err());
+    assert!(backend.align_sequences(&[b"A\nC", b"ADC"]).is_err());
+
+    // 3. Thread counts > 256 are clamped safely without overflowing active_thread_pool_v2.
+    let high_t = FamsadBackend::new()
+        .with_stdio_bin(famsad_bin())
+        .with_threads(512)
+        .align_sequences(&[b"MKTVRQERLKSIV", b"MKTVRRLKSIV", b"MKTVRQERLKSII"])
+        .unwrap();
+    assert_eq!(high_t.n_rows, 3);
+
+    // 4. Right-terminal gap penalty parity in --addfragments / 1-seq --add when base already
+    //    contains trailing terminal gaps at base_width.
+    let base_with_trailing_gaps =
+        AlignedMatrix::from_rows(&[b"ACDEFG-", b"ACDEF--", b"ACDEFGH"]).unwrap();
+    let single_overhang: &[&[u8]] = &[b"ACDEFGHIK"];
+    let single_profile = AlignedMatrix::from_rows(single_overhang).unwrap();
+    let no_ref_backend = FamsadBackend::new()
+        .with_stdio_bin(famsad_bin())
+        .with_options(AlignOptions {
+            refine_mode: RefineMode::Off,
+            ..AlignOptions::default()
+        });
+    let via_add = no_ref_backend
+        .add_sequences(&base_with_trailing_gaps, single_overhang, false)
+        .unwrap();
+    let via_frag = no_ref_backend
+        .add_sequences(&base_with_trailing_gaps, single_overhang, true)
+        .unwrap();
+    let via_prof = no_ref_backend
+        .align_profiles(&base_with_trailing_gaps, &single_profile)
+        .unwrap();
+    assert_eq!(via_add, via_prof);
+    assert_eq!(via_frag, via_prof);
+
+    // 5. 0-column CLEAN_MSA output preserves row count when re-cleaned, and row() bounds-checks.
+    let gappy = AlignedMatrix::from_rows(&[b"A-C", b"-BC", b"AB-"]).unwrap();
+    let trimmed = backend
+        .clean_msa(
+            &gappy,
+            &CleanOptions {
+                min_occupancy: Some(1.0),
+                ..CleanOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!((trimmed.n_rows, trimmed.n_cols), (3, 0));
+    let recleaned = backend
+        .clean_msa(&trimmed, &CleanOptions::default())
+        .unwrap();
+    assert_eq!((recleaned.n_rows, recleaned.n_cols), (3, 0));
+    assert_eq!(recleaned.row(2), b"");
+    let oob = std::panic::catch_unwind(|| {
+        let _ = recleaned.row(3);
+    });
+    assert!(oob.is_err(), "row(3) on 3x0 matrix must panic");
+}

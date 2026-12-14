@@ -174,5 +174,104 @@ class TestJobThreadCap(unittest.TestCase):
                 self.assertEqual(val, results[(None, 1, "pid")], f"distances differ for {key}")
 
 
+class TestReviewRegressions(unittest.TestCase):
+    def test_zero_lcs_nul_bytes_wire_resilience_and_live_socket_guard(self) -> None:
+        import socket
+        import struct
+        import subprocess
+
+        # 1. Zero-LCS disjoint sequences across UPGMA, NJ, SL, SLINK, and Medoid/PartTree
+        disjoint = [b"AAAA", b"CCCC", b"GGGG", b"TTTT"]
+        for gt in ("sl", "slink", "upgma", "nj"):
+            for heur in (None, "medoid", "parttree"):
+                opts = AlignOptions(
+                    guide_tree=gt,  # type: ignore[arg-type]
+                    tree_heuristic=heur,  # type: ignore[arg-type]
+                    medoid_threshold=2,
+                    refine_mode="on",
+                    n_refinements=5,
+                )
+                with FamsadClient(options=opts, threads=2) as client:
+                    msa = client.align_sequences(disjoint)
+                    self.assertEqual(msa.n_rows, 4)
+                    for i, s in enumerate(disjoint):
+                        self.assertEqual(_ungap(msa.row(i)), s)
+
+        # 2. NUL bytes, control chars, and newline FASTA headers rejected
+        with FamsadClient() as client:
+            with self.assertRaises(FamsadError):
+                client.align_sequences([b"A\x00C", b"ADC"])
+            msa = client.align_sequences([b"AC_DE~F", b"AC_DE~G"])
+            self.assertEqual(_ungap(msa.row(0)), b"AC_DE~F")
+            with self.assertRaises(ValueError):
+                msa.to_fasta(["ok", "bad\nheader"])
+
+        # 3. Raw wire resilience on socket daemon:
+        #    - raw NUL byte in sequence returns STATUS_INVALID_ARGUMENT (0x01) without crashing
+        #      and keeps the same stream synchronized for subsequent PING!
+        #    - huge bogus sequence count (0xFFFFFFFF) in tiny frame returns STATUS_PROTOCOL_ERROR
+        #      immediately without attempting a 16 GiB allocation!
+        #    - starting a second `famsad --socket` on the same active socket refuses to hijack it!
+        famsad_bin = REPO_ROOT / "bin" / "famsad"
+        with FamsadDaemon() as daemon:
+            # Second daemon on active socket must fail cleanly without unlinking live socket
+            dup = subprocess.run(
+                [os.fspath(famsad_bin), "--socket", os.fspath(daemon.socket_path)],
+                capture_output=True,
+                timeout=5.0,
+            )
+            self.assertNotEqual(dup.returncode, 0)
+            self.assertTrue(daemon.socket_path.exists())
+
+            # Raw wire check on same socket connection
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.connect(os.fspath(daemon.socket_path))
+                params = AlignOptions(refine_mode="off").encode(1)
+                # Send OP_ALIGN with raw NUL byte bypassing Python client pre-check
+                bad_seq_payload = params + struct.pack("<III", 2, 3, 3) + b"A\x00CADC"
+                s.sendall(struct.pack("<4sB3sII", b"FMS1", 0x02, b"\x00\x00\x00", 77, len(bad_seq_payload)) + bad_seq_payload)
+                rhdr = s.recv(16)
+                magic, status, _, got_id, rlen = struct.unpack("<4sB3sII", rhdr)
+                err_body = s.recv(rlen)
+                self.assertEqual(magic, b"FMS1")
+                self.assertEqual(status, 0x01)  # STATUS_INVALID_ARGUMENT
+                self.assertEqual(got_id, 77)
+                self.assertIn(b"invalid non-printable", err_body)
+
+                # Same socket connection stays alive and synchronized for OP_PING!
+                s.sendall(struct.pack("<4sB3sII", b"FMS1", 0x01, b"\x00\x00\x00", 78, 0))
+                rhdr2 = s.recv(16)
+                magic2, status2, _, got_id2, rlen2 = struct.unpack("<4sB3sII", rhdr2)
+                _ = s.recv(rlen2)
+                self.assertEqual((magic2, status2, got_id2), (b"FMS1", 0x00, 78))
+
+            # Huge count (n_seqs = 0xFFFFFFFF) in 28-byte payload rejected cleanly without OOM
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s2:
+                s2.connect(os.fspath(daemon.socket_path))
+                trunc_payload = params + struct.pack("<I", 0xFFFFFFFF)
+                s2.sendall(struct.pack("<4sB3sII", b"FMS1", 0x02, b"\x00\x00\x00", 99, len(trunc_payload)) + trunc_payload)
+                rhdr3 = s2.recv(16)
+                _, status3, _, got_id3, rlen3 = struct.unpack("<4sB3sII", rhdr3)
+                _ = s2.recv(rlen3)
+                self.assertEqual((status3, got_id3), (0x02, 99))  # STATUS_PROTOCOL_ERROR
+
+    def test_pyproject_license_files_exclude_gpl_root_license(self) -> None:
+        import tomllib
+
+        data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(data["project"]["license"], "MIT OR Apache-2.0")
+        lfiles = data["project"]["license-files"]
+        self.assertEqual(
+            sorted(lfiles),
+            [
+                "crates/famsad-client/LICENSE-APACHE",
+                "crates/famsad-client/LICENSE-MIT",
+            ],
+        )
+        apache_txt = (REPO_ROOT / "crates/famsad-client/LICENSE-APACHE").read_text(encoding="utf-8")
+        self.assertIn("TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION", apache_txt)
+        self.assertIn("END OF TERMS AND CONDITIONS", apache_txt)
+
+
 if __name__ == "__main__":
     unittest.main()

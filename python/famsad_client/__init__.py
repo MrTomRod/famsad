@@ -43,6 +43,8 @@ __all__ = [
 __version__ = "0.1.0"
 
 _MAGIC = b"FMS1"
+_MAX_FRAME_LEN = 1024 * 1024 * 1024  # 1 GiB frame guard
+_MAX_IDLE_CONNS = 64
 _HDR_STRUCT = struct.Struct("<4sB3sII")
 _PARAMS_STRUCT = struct.Struct("<IBBBBIIII")
 
@@ -56,6 +58,8 @@ _OP_DISTANCES = 0x07
 _OP_GUIDE_TREE = 0x08
 
 _STATUS_OK = 0x00
+_STATUS_INVALID_ARGUMENT = 0x01
+_STATUS_INTERNAL_ERROR = 0x03
 
 _FLAG_KEEP_DUPLICATES = 0x01
 _FLAG_NEUTRAL_X = 0x02
@@ -83,6 +87,28 @@ class FamsadError(RuntimeError):
     """Error raised on validation, transport, or ``famsad`` backend failures."""
 
 
+class _SynchronizedAppError(FamsadError):
+    """Application-level error returned by ``famsad`` where the wire stream stays in sync."""
+
+
+_PRINTABLE_ASCII_TABLE = bytes(1 if 0x21 <= b <= 0x7E else 0 for b in range(256))
+
+
+def _validate_printable_ascii(buf: bytes, *, what: str) -> None:
+    if not buf:
+        return
+    # Fast C-level check via translate(None, valid_bytes):
+    invalid = buf.translate(None, _VALID_PRINTABLE_BYTES)
+    if invalid:
+        bad = invalid[0]
+        raise FamsadError(
+            f"{what} contains invalid non-printable/non-ASCII byte (0x{bad:02X})"
+        )
+
+
+_VALID_PRINTABLE_BYTES = bytes(range(0x21, 0x7F))
+
+
 @dataclass(frozen=True, slots=True)
 class DaemonInfo:
     """Runtime metadata reported by ``famsad`` on ``PING``."""
@@ -104,9 +130,16 @@ class AlignedMatrix:
     def __post_init__(self) -> None:
         if self.n_rows < 0 or self.n_cols < 0:
             raise ValueError("n_rows and n_cols must be non-negative")
+        if self.n_rows == 0 and self.n_cols != 0:
+            raise ValueError("matrix with 0 rows must have 0 cols")
         if len(self.data) != self.n_rows * self.n_cols:
             raise ValueError(
                 f"data length ({len(self.data)}) != n_rows * n_cols ({self.n_rows} * {self.n_cols})"
+            )
+        invalid = self.data.translate(None, _VALID_PRINTABLE_BYTES)
+        if invalid:
+            raise ValueError(
+                f"aligned matrix contains invalid non-printable/non-ASCII byte (0x{invalid[0]:02X})"
             )
 
     @classmethod
@@ -146,6 +179,8 @@ class AlignedMatrix:
             else:
                 h = headers[r]
                 hdr = h.encode("utf-8") if isinstance(h, str) else bytes(h)
+                if b"\n" in hdr or b"\r" in hdr:
+                    raise ValueError(f"FASTA header at row {r} must not contain newline characters")
             parts.append(b">" + hdr + b"\n" + self.row(r) + b"\n")
         return b"".join(parts)
 
@@ -284,11 +319,15 @@ def _resolve_default_bin() -> Path:
 def _normalize_seqs(seqs: Iterable[bytes | str]) -> list[bytes]:
     out: list[bytes] = []
     for i, s in enumerate(seqs):
-        b = s.encode("ascii") if isinstance(s, str) else bytes(s)
+        try:
+            b = s.encode("ascii") if isinstance(s, str) else bytes(s)
+        except UnicodeEncodeError as exc:
+            raise FamsadError(f"sequence at row {i} contains non-ASCII characters") from exc
         if not b:
             raise FamsadError(f"sequence at row {i} is empty")
         if b"-" in b:
             raise FamsadError(f"sequence at row {i} contains a gap character ('-')")
+        _validate_printable_ascii(b, what=f"sequence at row {i}")
         out.append(b)
     return out
 
@@ -355,6 +394,8 @@ class _StdioConn(_RawConn):
         return b"".join(chunks)
 
     def roundtrip(self, op: int, req_id: int, payload: bytes) -> bytes:
+        if len(payload) > _MAX_FRAME_LEN:
+            raise FamsadError("payload exceeds 1 GiB FMS1 frame limit")
         hdr = _HDR_STRUCT.pack(_MAGIC, op, b"\x00\x00\x00", req_id, len(payload))
         self._stdin.write(hdr)
         if payload:
@@ -367,14 +408,25 @@ class _StdioConn(_RawConn):
             raise FamsadError("invalid FMS1 magic in famsad response")
         if got_id != req_id:
             raise FamsadError(f"mismatched req_id: got {got_id}, expected {req_id}")
+        if rlen > _MAX_FRAME_LEN:
+            raise FamsadError(f"famsad response length {rlen} exceeds 1 GiB frame limit")
         body = self._read_exact(rlen) if rlen > 0 else b""
         if status != _STATUS_OK:
-            raise FamsadError(f"famsad error (status {status}): {body.decode('utf-8', 'replace')}")
+            msg = f"famsad error (status {status}): {body.decode('utf-8', 'replace')}"
+            if status in (_STATUS_INVALID_ARGUMENT, _STATUS_INTERNAL_ERROR):
+                raise _SynchronizedAppError(msg)
+            raise FamsadError(msg)
         return body
 
     def close(self) -> None:
+        # Close both stdin and stdout BEFORE waiting so a child blocked writing a >64 KiB
+        # response frame immediately receives EPIPE instead of stalling until timeout.
         try:
             self._stdin.close()
+        except Exception:
+            pass
+        try:
+            self._stdout.close()
         except Exception:
             pass
         try:
@@ -382,8 +434,10 @@ class _StdioConn(_RawConn):
         except subprocess.TimeoutExpired:
             self._proc.kill()
             self._proc.wait()
+
+    def __del__(self) -> None:
         try:
-            self._stdout.close()
+            self.close()
         except Exception:
             pass
 
@@ -409,6 +463,8 @@ class _SocketConn(_RawConn):
         return bytes(buf)
 
     def roundtrip(self, op: int, req_id: int, payload: bytes) -> bytes:
+        if len(payload) > _MAX_FRAME_LEN:
+            raise FamsadError("payload exceeds 1 GiB FMS1 frame limit")
         hdr = _HDR_STRUCT.pack(_MAGIC, op, b"\x00\x00\x00", req_id, len(payload))
         self._sock.sendall(hdr + payload)
 
@@ -418,15 +474,26 @@ class _SocketConn(_RawConn):
             raise FamsadError("invalid FMS1 magic in famsad response")
         if got_id != req_id:
             raise FamsadError(f"mismatched req_id: got {got_id}, expected {req_id}")
+        if rlen > _MAX_FRAME_LEN:
+            raise FamsadError(f"famsad response length {rlen} exceeds 1 GiB frame limit")
         body = self._recv_exact(rlen) if rlen > 0 else b""
         if status != _STATUS_OK:
-            raise FamsadError(f"famsad error (status {status}): {body.decode('utf-8', 'replace')}")
+            msg = f"famsad error (status {status}): {body.decode('utf-8', 'replace')}"
+            if status in (_STATUS_INVALID_ARGUMENT, _STATUS_INTERNAL_ERROR):
+                raise _SynchronizedAppError(msg)
+            raise FamsadError(msg)
         return body
 
     def close(self) -> None:
         try:
             self._sock.close()
         except OSError:
+            pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
             pass
 
 
@@ -459,36 +526,48 @@ class FamsadDaemon:
             stdout=subprocess.DEVNULL,
             stderr=None,
         )
-        deadline = time.monotonic() + self._startup_timeout
-        while time.monotonic() < deadline:
-            if self._proc.poll() is not None:
-                raise FamsadError(
-                    f"famsad socket daemon exited prematurely with code {self._proc.returncode}"
-                )
-            if self.socket_path.exists():
-                try:
-                    client = FamsadClient(socket_path=self.socket_path)
-                    client.ping()
-                    client.close()
-                    return self
-                except FamsadError:
-                    pass
-            time.sleep(0.01)
-        self.stop()
-        raise FamsadError(f"timed out waiting for famsad socket '{self.socket_path}'")
+        try:
+            deadline = time.monotonic() + self._startup_timeout
+            while time.monotonic() < deadline:
+                if self._proc.poll() is not None:
+                    rc = self._proc.returncode
+                    raise FamsadError(
+                        f"famsad socket daemon exited prematurely with code {rc}"
+                    )
+                if self.socket_path.exists():
+                    try:
+                        with FamsadClient(socket_path=self.socket_path) as client:
+                            client.ping()
+                        return self
+                    except FamsadError:
+                        pass
+                time.sleep(0.01)
+            raise FamsadError(f"timed out waiting for famsad socket '{self.socket_path}'")
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         if self._proc is not None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait()
+            else:
                 self._proc.wait()
             self._proc = None
         if self._tmpdir is not None:
             self._tmpdir.cleanup()
             self._tmpdir = None
+
+    def __del__(self) -> None:
+        try:
+            self.stop()
+        except Exception:
+            pass
 
     def client(self, **kwargs: object) -> FamsadClient:
         return FamsadClient(socket_path=self.socket_path, **kwargs)  # type: ignore[arg-type]
@@ -532,6 +611,16 @@ class FamsadClient:
             return _SocketConn(Path(env_sock))
         return _StdioConn(_resolve_default_bin())
 
+    def _return_conn(self, conn: _RawConn) -> None:
+        with self._lock:
+            if self._closed or len(self._idle) >= _MAX_IDLE_CONNS:
+                should_close = True
+            else:
+                self._idle.append(conn)
+                should_close = False
+        if should_close:
+            conn.close()
+
     def _request(self, op: int, payload: bytes) -> bytes:
         with self._lock:
             if self._closed:
@@ -546,6 +635,9 @@ class FamsadClient:
 
         try:
             resp = conn.roundtrip(op, req_id, payload)
+        except _SynchronizedAppError as exc:
+            self._return_conn(conn)
+            raise FamsadError(str(exc)) from None
         except (EOFError, BrokenPipeError, ConnectionResetError):
             conn.close()
             if not reused:
@@ -553,18 +645,19 @@ class FamsadClient:
             conn = self._open_conn()
             try:
                 resp = conn.roundtrip(op, req_id, payload)
-            except Exception as exc:
+            except _SynchronizedAppError as exc:
+                self._return_conn(conn)
+                raise FamsadError(str(exc)) from None
+            except BaseException as exc:
                 conn.close()
-                raise FamsadError(str(exc)) from exc
-        except Exception:
+                if isinstance(exc, Exception):
+                    raise FamsadError(str(exc)) from exc
+                raise
+        except BaseException:
             conn.close()
             raise
 
-        with self._lock:
-            if self._closed:
-                conn.close()
-            else:
-                self._idle.append(conn)
+        self._return_conn(conn)
         return resp
 
     def close(self) -> None:
@@ -574,6 +667,12 @@ class FamsadClient:
             self._idle.clear()
         for c in conns:
             c.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def __enter__(self) -> FamsadClient:
         return self
@@ -587,15 +686,21 @@ class FamsadClient:
 
         def read_str16() -> str:
             nonlocal pos
+            if len(resp) - pos < 2:
+                raise FamsadError("truncated string length in PING response")
             (slen,) = struct.unpack_from("<H", resp, pos)
             pos += 2
-            s = bytes(resp[pos : pos + slen]).decode("utf-8")
+            if len(resp) - pos < slen:
+                raise FamsadError("truncated string body in PING response")
+            s = bytes(resp[pos : pos + slen]).decode("utf-8", "replace")
             pos += slen
             return s
 
         d_ver = read_str16()
         f_ver = read_str16()
         simd = read_str16()
+        if len(resp) - pos < 4:
+            raise FamsadError("truncated hw_threads in PING response")
         (hwt,) = struct.unpack_from("<I", resp, pos)
         return DaemonInfo(d_ver, f_ver, simd, hwt)
 
@@ -620,6 +725,10 @@ class FamsadClient:
         norm = _normalize_seqs(new_seqs)
         if base.n_rows == 0:
             return self.align_sequences(norm)
+        for r in range(base.n_rows):
+            row = base.row(r)
+            if not row or len(row) == row.count(b"-"):
+                raise FamsadError(f"aligned row {r} has 0 non-gap residues")
         if not norm:
             return base
         payload = (
@@ -764,6 +873,8 @@ class FamsadClient:
             parts.append(jpay)
 
         resp = memoryview(self._request(_OP_BATCH, b"".join(parts)))
+        if len(resp) < 4:
+            raise FamsadError("truncated batch response header")
         (count,) = struct.unpack_from("<I", resp, 0)
         if count != len(jobs):
             raise FamsadError(f"batch result count mismatch: got {count}, expected {len(jobs)}")
@@ -789,8 +900,14 @@ class FamsadClient:
             + _encode_seq_list(norm)
         )
         resp = memoryview(self._request(_OP_DISTANCES, payload))
+        if len(resp) < 4:
+            raise FamsadError("truncated distance matrix response header")
         (n,) = struct.unpack_from("<I", resp, 0)
+        if n != len(norm):
+            raise FamsadError(f"distance matrix count mismatch: got {n}, expected {len(norm)}")
         n_pairs = n * (n - 1) // 2
+        if len(resp) != 4 + n_pairs * 4:
+            raise FamsadError("truncated distance matrix payload")
         return struct.unpack_from(f"<{n_pairs}f", resp, 4)
 
     def build_tree(self, seqs: Sequence[bytes | str]) -> str:
@@ -799,5 +916,9 @@ class FamsadClient:
             return ""
         payload = self.options.encode(self.threads) + _encode_seq_list(norm)
         resp = memoryview(self._request(_OP_GUIDE_TREE, payload))
+        if len(resp) < 4:
+            raise FamsadError("truncated guide tree response header")
         (slen,) = struct.unpack_from("<I", resp, 0)
+        if len(resp) - 4 < slen:
+            raise FamsadError("truncated guide tree payload")
         return bytes(resp[4 : 4 + slen]).decode("utf-8")

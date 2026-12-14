@@ -9,6 +9,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +59,8 @@ namespace {
 constexpr const char* FAMSAD_VERSION = "0.1.0";
 constexpr uint8_t MAGIC[4] = {'F', 'M', 'S', '1'};
 constexpr uint32_t MAX_PAYLOAD_LEN = 1024u * 1024u * 1024u; // 1 GiB frame guard
+constexpr uint32_t MAX_FAMSA_THREADS = 256u; // refresh::active_thread_pool_v2 hard limit
+constexpr size_t MAX_SOCKET_CLIENTS = 128u;
 
 // Opcodes
 constexpr uint8_t OP_PING           = 0x01;
@@ -106,8 +110,8 @@ public:
 
     size_t remaining() const { return len_ - pos_; }
 
-    void require(size_t n) const {
-        if (len_ - pos_ < n) {
+    void require(uint64_t n) const {
+        if (n > static_cast<uint64_t>(len_ - pos_)) {
             throw ProtocolError("truncated request payload");
         }
     }
@@ -153,6 +157,8 @@ class ByteWriter {
 
 public:
     explicit ByteWriter(std::vector<uint8_t>& buf) : buf_(buf) {}
+
+    void reserve(size_t n) { buf_.reserve(buf_.size() + n); }
 
     void write_u8(uint8_t v) { buf_.push_back(v); }
 
@@ -214,10 +220,21 @@ WireAlignParams parse_align_params(ByteReader& r) {
     return p;
 }
 
+inline bool is_valid_printable_residue_or_gap(uint8_t b, bool allow_gap) {
+    if (b < 0x21u || b > 0x7Eu) {
+        return false;
+    }
+    if (!allow_gap && b == static_cast<uint8_t>('-')) {
+        return false;
+    }
+    return true;
+}
+
 std::vector<std::string_view> parse_sequence_list(ByteReader& r, bool forbid_empty_and_gaps = true) {
     uint32_t n_seqs = r.read_u32();
+    r.require(static_cast<uint64_t>(n_seqs) * 4ull);
     std::vector<uint32_t> lengths(n_seqs);
-    size_t total_bytes = 0;
+    uint64_t total_bytes = 0;
     for (uint32_t i = 0; i < n_seqs; ++i) {
         lengths[i] = r.read_u32();
         total_bytes += lengths[i];
@@ -228,13 +245,19 @@ std::vector<std::string_view> parse_sequence_list(ByteReader& r, bool forbid_emp
     seqs.reserve(n_seqs);
     for (uint32_t i = 0; i < n_seqs; ++i) {
         std::string_view sv = r.read_slice(lengths[i]);
-        if (forbid_empty_and_gaps) {
-            if (sv.empty()) {
-                throw InvalidArgumentError("sequence at row " + std::to_string(i) + " is empty");
-            }
-            if (sv.find('-') != std::string_view::npos) {
+        if (forbid_empty_and_gaps && sv.empty()) {
+            throw InvalidArgumentError("sequence at row " + std::to_string(i) + " is empty");
+        }
+        for (char ch : sv) {
+            const auto b = static_cast<uint8_t>(ch);
+            if (forbid_empty_and_gaps && b == static_cast<uint8_t>('-')) {
                 throw InvalidArgumentError(
                     "sequence at row " + std::to_string(i) + " contains a gap character ('-')");
+            }
+            if (!is_valid_printable_residue_or_gap(b, /*allow_gap=*/!forbid_empty_and_gaps)) {
+                throw InvalidArgumentError(
+                    "sequence at row " + std::to_string(i) +
+                    " contains invalid non-printable/non-ASCII byte (" + std::to_string(b) + ")");
             }
         }
         seqs.push_back(sv);
@@ -264,6 +287,14 @@ MatrixView parse_matrix_view(ByteReader& r) {
         throw ProtocolError("matrix data exceeds payload bounds");
     }
     m.data = r.read_slice(static_cast<size_t>(total));
+    for (char ch : m.data) {
+        const auto b = static_cast<uint8_t>(ch);
+        if (!is_valid_printable_residue_or_gap(b, /*allow_gap=*/true)) {
+            throw InvalidArgumentError(
+                "aligned matrix contains invalid non-printable/non-ASCII byte (" +
+                std::to_string(b) + ")");
+        }
+    }
     return m;
 }
 
@@ -373,6 +404,7 @@ CParams build_cparams(
     if (apply_job_thread_cap) {
         params.n_threads = std::min<uint32_t>(params.n_threads, job_thread_cap());
     }
+    params.n_threads = std::clamp<uint32_t>(params.n_threads, 1u, MAX_FAMSA_THREADS);
 
     switch (wp.gt_method) {
         case 0: params.gt_method = GT::MST_Prim; break;
@@ -422,10 +454,13 @@ CParams build_cparams(
         params.thr_refinement = wp.thr_refinement;
     }
     if (wp.medoid_threshold > 0) {
-        if (static_cast<int>(wp.medoid_threshold) < params.medoid.num_seeds) {
-            params.medoid.num_seeds = std::max(2, static_cast<int>(wp.medoid_threshold));
+        const int m_thr = static_cast<int>(std::min<uint32_t>(
+            wp.medoid_threshold, static_cast<uint32_t>(std::numeric_limits<int>::max())));
+        if (m_thr < params.medoid.num_seeds) {
+            params.medoid.num_seeds = std::max(2, m_thr);
         }
-        params.medoid.threshold = static_cast<int>(wp.medoid_threshold);
+        params.medoid.threshold = m_thr;
+        params.medoid.sample_size = std::max(params.medoid.sample_size, m_thr);
     }
 
     return params;
@@ -618,7 +653,9 @@ OwnedMatrix execute_add_fragments(
     for (size_t j = 1; j <= base_width; ++j) {
         counter_t s_open = 0, s_ext = 0, s_topen = 0, s_text = 0;
         if (j == base_width) {
-            s_topen = static_cast<counter_t>(prof2_card);
+            counter_t* col = base_prof.counters.get_column(base_width);
+            s_text = col[static_cast<size_t>(GAP_TERM_OPEN)] + col[static_cast<size_t>(GAP_TERM_EXT)];
+            s_topen = static_cast<counter_t>(prof2_card) - s_text;
         } else {
             s_topen += base_prof.counters.get_value(j + 1, GAP_TERM_OPEN);
             counter_t* col = base_prof.counters.get_column(j);
@@ -819,28 +856,43 @@ OwnedMatrix execute_add_fragments(
     };
 
     const uint32_t worker_cnt = std::min<uint32_t>(
-        std::max<uint32_t>(1u, requested_threads(wp, 1)), n_new);
+        std::min<uint32_t>(std::max<uint32_t>(1u, requested_threads(wp, 1)), MAX_FAMSA_THREADS),
+        n_new);
     if (worker_cnt <= 1 || n_new <= 1) {
         for (uint32_t k = 0; k < n_new; ++k) {
             align_one_fragment(k);
         }
     } else {
         std::atomic<uint32_t> cursor{0};
-        std::vector<std::thread> pool;
-        pool.reserve(worker_cnt);
-        for (uint32_t t = 0; t < worker_cnt; ++t) {
-            pool.emplace_back([&]() {
-                while (true) {
-                    uint32_t k = cursor.fetch_add(1, std::memory_order_relaxed);
-                    if (k >= n_new) {
-                        break;
+        std::atomic<bool> failed{false};
+        std::mutex exc_mtx;
+        std::exception_ptr first_exc = nullptr;
+        {
+            std::vector<std::jthread> pool;
+            pool.reserve(worker_cnt);
+            for (uint32_t t = 0; t < worker_cnt; ++t) {
+                pool.emplace_back([&]() {
+                    while (!failed.load(std::memory_order_relaxed)) {
+                        uint32_t k = cursor.fetch_add(1, std::memory_order_relaxed);
+                        if (k >= n_new) {
+                            break;
+                        }
+                        try {
+                            align_one_fragment(k);
+                        } catch (...) {
+                            failed.store(true, std::memory_order_relaxed);
+                            std::lock_guard<std::mutex> lk(exc_mtx);
+                            if (!first_exc) {
+                                first_exc = std::current_exception();
+                            }
+                            break;
+                        }
                     }
-                    align_one_fragment(k);
-                }
-            });
+                });
+            }
         }
-        for (auto& th : pool) {
-            th.join();
+        if (first_exc) {
+            std::rethrow_exception(first_exc);
         }
     }
 
@@ -853,10 +905,18 @@ OwnedMatrix execute_add_fragments(
 
     size_t out_cols = base_width;
     for (size_t v : max_ins) {
+        if (out_cols > std::numeric_limits<uint32_t>::max() - v) {
+            throw InvalidArgumentError("resulting alignment width exceeds u32 limit");
+        }
         out_cols += v;
     }
 
-    const uint32_t total_rows = n_base + n_new;
+    const uint64_t total_rows64 = static_cast<uint64_t>(n_base) + n_new;
+    if (total_rows64 > std::numeric_limits<uint32_t>::max() ||
+        8ull + total_rows64 * static_cast<uint64_t>(out_cols) > MAX_PAYLOAD_LEN) {
+        throw InvalidArgumentError("resulting alignment exceeds FMS1 frame payload limit");
+    }
+    const uint32_t total_rows = static_cast<uint32_t>(total_rows64);
     OwnedMatrix out;
     out.n_rows = total_rows;
     out.n_cols = static_cast<uint32_t>(out_cols);
@@ -919,7 +979,11 @@ OwnedMatrix execute_align_profiles_impl(
         return m;
     }
 
-    const uint32_t total_rows = p1.n_rows + p2.n_rows;
+    const uint64_t total_rows64 = static_cast<uint64_t>(p1.n_rows) + p2.n_rows;
+    if (total_rows64 > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+        throw InvalidArgumentError("combined profile row count exceeds limit");
+    }
+    const uint32_t total_rows = static_cast<uint32_t>(total_rows64);
     std::vector<std::string> ungapped_store;
     ungapped_store.reserve(total_rows);
     for (uint32_t r = 0; r < p1.n_rows; ++r) {
@@ -1084,6 +1148,7 @@ OwnedMatrix execute_op_clean_msa(
     uint32_t clean_flags = r.read_u32();
     float min_occupancy = r.read_f32();
     uint32_t n_keep_rows = r.read_u32();
+    r.require(static_cast<uint64_t>(n_keep_rows) * 4ull);
     std::vector<uint32_t> keep_rows(n_keep_rows);
     for (uint32_t i = 0; i < n_keep_rows; ++i) {
         keep_rows[i] = r.read_u32();
@@ -1095,10 +1160,7 @@ OwnedMatrix execute_op_clean_msa(
         throw InvalidArgumentError("min_occupancy must be in [0.0, 1.0]");
     }
 
-    if (keep_rows.empty()) {
-        keep_rows.resize(msa.n_rows);
-        std::iota(keep_rows.begin(), keep_rows.end(), 0u);
-    } else {
+    if (!keep_rows.empty()) {
         for (uint32_t idx : keep_rows) {
             if (idx >= msa.n_rows) {
                 throw InvalidArgumentError(
@@ -1108,10 +1170,20 @@ OwnedMatrix execute_op_clean_msa(
         }
     }
 
-    const size_t n_out_rows = keep_rows.size();
-    if (n_out_rows == 0 || msa.n_cols == 0) {
+    const uint32_t out_row_count = keep_rows.empty() ? msa.n_rows : static_cast<uint32_t>(keep_rows.size());
+    if (out_row_count == 0) {
         return OwnedMatrix{0, 0, {}};
     }
+    if (msa.n_cols == 0) {
+        return OwnedMatrix{out_row_count, 0, {}};
+    }
+
+    if (keep_rows.empty()) {
+        keep_rows.resize(msa.n_rows);
+        std::iota(keep_rows.begin(), keep_rows.end(), 0u);
+    }
+
+    const size_t n_out_rows = keep_rows.size();
 
     std::vector<std::string> ungapped_store;
     ungapped_store.reserve(n_out_rows);
@@ -1226,7 +1298,17 @@ OwnedMatrix execute_op_clean_msa(
 
     if (do_refine && prof->Size() >= 2 && prof->width > 0) {
         CProfile* raw_prof = prof_guard.release();
+        struct RawProfOwner {
+            CProfile*& ref;
+            bool engaged{true};
+            ~RawProfOwner() {
+                if (engaged) {
+                    delete ref;
+                }
+            }
+        } raw_owner{raw_prof};
         bool ok = famsa.RefineAlignment(raw_prof, famsa.params.n_threads);
+        raw_owner.engaged = false;
         prof_guard.reset(raw_prof);
         if (!ok) {
             throw std::runtime_error("CFAMSA::RefineAlignment failed during CLEAN_MSA");
@@ -1244,64 +1326,82 @@ OwnedMatrix execute_op_clean_msa(
     return out;
 }
 
+uint64_t saturate_cost(unsigned __int128 c) {
+    constexpr unsigned __int128 kMax = std::numeric_limits<uint64_t>::max();
+    return c > kMax ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(c);
+}
+
 // Estimate job cost (N * L_max^2) without full execution for straggler scheduling.
 uint64_t estimate_job_cost(uint8_t op, ByteReader r) {
     (void)parse_align_params(r);
     if (op == OP_ALIGN) {
         uint32_t n = r.read_u32();
+        r.require(static_cast<uint64_t>(n) * 4ull);
         uint64_t max_len = 0;
         for (uint32_t i = 0; i < n; ++i) {
             max_len = std::max<uint64_t>(max_len, r.read_u32());
         }
-        return static_cast<uint64_t>(n) * max_len * max_len;
+        return saturate_cost(static_cast<unsigned __int128>(n) * max_len * max_len);
     }
     if (op == OP_ADD) {
         uint8_t add_mode = r.read_u8();
         r.skip(3);
         MatrixView base = parse_matrix_view(r);
         uint32_t m = r.read_u32();
+        r.require(static_cast<uint64_t>(m) * 4ull);
         uint64_t max_new = 0;
         for (uint32_t i = 0; i < m; ++i) {
             max_new = std::max<uint64_t>(max_new, r.read_u32());
         }
         uint64_t len = std::max<uint64_t>(base.n_cols, max_new);
         uint64_t eff_rows = add_mode == 1 ? std::max<uint64_t>(1, m) : std::max<uint64_t>(1, 2ull * m);
-        return eff_rows * len * len;
+        return saturate_cost(static_cast<unsigned __int128>(eff_rows) * len * len);
     }
     if (op == OP_ALIGN_PROFILES) {
         MatrixView p1 = parse_matrix_view(r);
         MatrixView p2 = parse_matrix_view(r);
         uint64_t len = std::max<uint64_t>(p1.n_cols, p2.n_cols);
-        return static_cast<uint64_t>(p1.n_rows + p2.n_rows) * len * len;
+        uint64_t rows = static_cast<uint64_t>(p1.n_rows) + static_cast<uint64_t>(p2.n_rows);
+        return saturate_cost(static_cast<unsigned __int128>(rows) * len * len);
     }
     if (op == OP_CLEAN_MSA) {
         uint32_t clean_flags = r.read_u32();
         (void)r.read_f32();
         uint32_t n_keep = r.read_u32();
+        r.require(static_cast<uint64_t>(n_keep) * 4ull);
         r.skip(static_cast<size_t>(n_keep) * 4);
         MatrixView msa = parse_matrix_view(r);
         uint64_t rows = n_keep > 0 ? n_keep : msa.n_rows;
         uint64_t mult = (clean_flags & CLEAN_REFINE) != 0 ? 4ull : 1ull;
-        return mult * rows * static_cast<uint64_t>(msa.n_cols);
+        return saturate_cost(static_cast<unsigned __int128>(mult) * rows * msa.n_cols);
     }
     throw InvalidArgumentError("unsupported batch job opcode: " + std::to_string(op));
 }
 
 OwnedMatrix execute_single_batch_job(uint8_t op, ByteReader r, uint32_t threads) {
+    OwnedMatrix out;
     switch (op) {
-        case OP_ALIGN:          return execute_op_align(r, threads);
-        case OP_ADD:            return execute_op_add(r, threads);
-        case OP_ALIGN_PROFILES: return execute_op_align_profiles(r, threads);
-        case OP_CLEAN_MSA:      return execute_op_clean_msa(r, threads);
+        case OP_ALIGN:          out = execute_op_align(r, threads); break;
+        case OP_ADD:            out = execute_op_add(r, threads); break;
+        case OP_ALIGN_PROFILES: out = execute_op_align_profiles(r, threads); break;
+        case OP_CLEAN_MSA:      out = execute_op_clean_msa(r, threads); break;
         default:
             throw InvalidArgumentError("unsupported batch job opcode: " + std::to_string(op));
     }
+    if (r.remaining() != 0) {
+        throw ProtocolError("unexpected trailing bytes in batch job payload");
+    }
+    return out;
 }
 
 void execute_op_batch(ByteReader& r, ByteWriter& w) {
     uint32_t req_threads = r.read_u32();
-    uint32_t n_threads = req_threads > 0 ? req_threads : default_hw_threads();
+    uint32_t n_threads = std::clamp<uint32_t>(
+        req_threads > 0 ? req_threads : default_hw_threads(), 1u, MAX_FAMSA_THREADS);
     uint32_t n_jobs = r.read_u32();
+    if (r.remaining() != 0 || n_jobs > 0) {
+        r.require(static_cast<uint64_t>(n_jobs) * 8ull);
+    }
 
     struct JobSlice {
         uint8_t op;
@@ -1394,49 +1494,56 @@ void execute_op_batch(ByteReader& r, ByteWriter& w) {
             uint8_t err_kind = STATUS_OK;
             std::string err_msg;
 
-            std::vector<std::thread> pool;
-            pool.reserve(workers);
-            for (uint32_t t = 0; t < workers; ++t) {
-                pool.emplace_back([&]() {
-                    while (!failed.load(std::memory_order_relaxed)) {
-                        size_t k = cursor.fetch_add(1, std::memory_order_relaxed);
-                        if (k >= parallel.size()) {
-                            break;
+            {
+                std::vector<std::jthread> pool;
+                pool.reserve(workers);
+                for (uint32_t t = 0; t < workers; ++t) {
+                    pool.emplace_back([&]() {
+                        while (!failed.load(std::memory_order_relaxed)) {
+                            size_t k = cursor.fetch_add(1, std::memory_order_relaxed);
+                            if (k >= parallel.size()) {
+                                break;
+                            }
+                            uint32_t idx = parallel[k];
+                            try {
+                                results[idx] = execute_single_batch_job(
+                                    jobs[idx].op, ByteReader(jobs[idx].ptr, jobs[idx].len), 1);
+                            } catch (const InvalidArgumentError& e) {
+                                failed.store(true, std::memory_order_relaxed);
+                                std::lock_guard<std::mutex> lk(err_mtx);
+                                if (idx < best_err_idx) {
+                                    best_err_idx = idx;
+                                    err_kind = STATUS_INVALID_ARGUMENT;
+                                    err_msg = "job " + std::to_string(idx) + ": " + e.what();
+                                }
+                            } catch (const ProtocolError& e) {
+                                failed.store(true, std::memory_order_relaxed);
+                                std::lock_guard<std::mutex> lk(err_mtx);
+                                if (idx < best_err_idx) {
+                                    best_err_idx = idx;
+                                    err_kind = STATUS_PROTOCOL_ERROR;
+                                    err_msg = "job " + std::to_string(idx) + ": " + e.what();
+                                }
+                            } catch (const std::exception& e) {
+                                failed.store(true, std::memory_order_relaxed);
+                                std::lock_guard<std::mutex> lk(err_mtx);
+                                if (idx < best_err_idx) {
+                                    best_err_idx = idx;
+                                    err_kind = STATUS_INTERNAL_ERROR;
+                                    err_msg = "job " + std::to_string(idx) + ": " + e.what();
+                                }
+                            } catch (...) {
+                                failed.store(true, std::memory_order_relaxed);
+                                std::lock_guard<std::mutex> lk(err_mtx);
+                                if (idx < best_err_idx) {
+                                    best_err_idx = idx;
+                                    err_kind = STATUS_INTERNAL_ERROR;
+                                    err_msg = "job " + std::to_string(idx) + ": unknown non-std exception";
+                                }
+                            }
                         }
-                        uint32_t idx = parallel[k];
-                        try {
-                            results[idx] = execute_single_batch_job(
-                                jobs[idx].op, ByteReader(jobs[idx].ptr, jobs[idx].len), 1);
-                        } catch (const InvalidArgumentError& e) {
-                            failed.store(true, std::memory_order_relaxed);
-                            std::lock_guard<std::mutex> lk(err_mtx);
-                            if (idx < best_err_idx) {
-                                best_err_idx = idx;
-                                err_kind = STATUS_INVALID_ARGUMENT;
-                                err_msg = "job " + std::to_string(idx) + ": " + e.what();
-                            }
-                        } catch (const ProtocolError& e) {
-                            failed.store(true, std::memory_order_relaxed);
-                            std::lock_guard<std::mutex> lk(err_mtx);
-                            if (idx < best_err_idx) {
-                                best_err_idx = idx;
-                                err_kind = STATUS_PROTOCOL_ERROR;
-                                err_msg = "job " + std::to_string(idx) + ": " + e.what();
-                            }
-                        } catch (const std::exception& e) {
-                            failed.store(true, std::memory_order_relaxed);
-                            std::lock_guard<std::mutex> lk(err_mtx);
-                            if (idx < best_err_idx) {
-                                best_err_idx = idx;
-                                err_kind = STATUS_INTERNAL_ERROR;
-                                err_msg = "job " + std::to_string(idx) + ": " + e.what();
-                            }
-                        }
-                    }
-                });
-            }
-            for (auto& th : pool) {
-                th.join();
+                    });
+                }
             }
 
             if (err_kind == STATUS_INVALID_ARGUMENT) {
@@ -1451,6 +1558,14 @@ void execute_op_batch(ByteReader& r, ByteWriter& w) {
         }
     }
 
+    uint64_t total_resp_bytes = 4;
+    for (const auto& mat : results) {
+        total_resp_bytes += 8ull + static_cast<uint64_t>(mat.data.size());
+    }
+    if (total_resp_bytes > MAX_PAYLOAD_LEN) {
+        throw InvalidArgumentError("batch response exceeds FMS1 frame payload limit");
+    }
+    w.reserve(static_cast<size_t>(total_resp_bytes));
     w.write_u32(n_jobs);
     for (const auto& mat : results) {
         write_matrix(w, mat);
@@ -1473,10 +1588,16 @@ void execute_op_distances(ByteReader& r, ByteWriter& w) {
     }
     auto seqs = parse_sequence_list(r, true);
     const uint32_t n = static_cast<uint32_t>(seqs.size());
-    w.write_u32(n);
     if (n <= 1) {
+        w.write_u32(n);
         return;
     }
+
+    const uint64_t n_pairs64 = (static_cast<uint64_t>(n) * (n - 1)) / 2ull;
+    if (4ull + n_pairs64 * 4ull > MAX_PAYLOAD_LEN) {
+        throw InvalidArgumentError("distance matrix exceeds FMS1 frame payload limit");
+    }
+    const size_t n_pairs = static_cast<size_t>(n_pairs64);
 
     // Lock-free row cursor, no per-row barrier: SMT threads help here, so no job thread cap.
     CParams cparams = build_cparams(wp, default_hw_threads(), /*apply_job_thread_cap=*/false);
@@ -1495,7 +1616,6 @@ void execute_op_distances(ByteReader& r, ByteWriter& w) {
         ptrs[i] = &seqvec[i];
     }
 
-    const size_t n_pairs = static_cast<size_t>(n) * (n - 1) / 2;
     std::vector<float> condensed(n_pairs, 0.0f);
 
     // Upper-triangle condensed offset for (i, j) with 0 <= i < j < n:
@@ -1506,28 +1626,39 @@ void execute_op_distances(ByteReader& r, ByteWriter& w) {
     const uint32_t nt = std::min<uint32_t>(std::max<uint32_t>(1u, cparams.n_threads), n);
     InMemoryDistanceHelper helper(static_cast<int>(nt), cparams.instruction_set);
     std::atomic<uint32_t> row_cursor{1};
+    std::atomic<bool> failed{false};
+    std::mutex exc_mtx;
+    std::exception_ptr first_exc = nullptr;
 
     auto worker_fn = [&]() {
-        CLCSBP lcsbp(cparams.instruction_set);
-        std::vector<float> row_vals;
-        Transform<float, Distance::pairwise_identity> pid_tf;
-        Transform<double, Distance::indel075_div_lcs> dist_tf;
+        try {
+            CLCSBP lcsbp(cparams.instruction_set);
+            std::vector<float> row_vals;
+            Transform<float, Distance::pairwise_identity> pid_tf;
+            Transform<double, Distance::indel075_div_lcs> dist_tf;
 
-        while (true) {
-            uint32_t row = row_cursor.fetch_add(1, std::memory_order_relaxed);
-            if (row >= n) {
-                break;
+            while (!failed.load(std::memory_order_relaxed)) {
+                uint32_t row = row_cursor.fetch_add(1, std::memory_order_relaxed);
+                if (row >= n) {
+                    break;
+                }
+                row_vals.resize(row);
+                if (as_pid == 1) {
+                    helper.calculateDistanceVector<CSequence*, float, decltype(pid_tf)>(
+                        pid_tf, ptrs[row], ptrs.data(), static_cast<int>(row), row_vals.data(), lcsbp);
+                } else {
+                    helper.calculateDistanceVector<CSequence*, float, decltype(dist_tf)>(
+                        dist_tf, ptrs[row], ptrs.data(), static_cast<int>(row), row_vals.data(), lcsbp);
+                }
+                for (uint32_t col = 0; col < row; ++col) {
+                    condensed[pair_index(col, row)] = row_vals[col];
+                }
             }
-            row_vals.resize(row);
-            if (as_pid == 1) {
-                helper.calculateDistanceVector<CSequence*, float, decltype(pid_tf)>(
-                    pid_tf, ptrs[row], ptrs.data(), static_cast<int>(row), row_vals.data(), lcsbp);
-            } else {
-                helper.calculateDistanceVector<CSequence*, float, decltype(dist_tf)>(
-                    dist_tf, ptrs[row], ptrs.data(), static_cast<int>(row), row_vals.data(), lcsbp);
-            }
-            for (uint32_t col = 0; col < row; ++col) {
-                condensed[pair_index(col, row)] = row_vals[col];
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(exc_mtx);
+            if (!first_exc) {
+                first_exc = std::current_exception();
             }
         }
     };
@@ -1535,16 +1666,18 @@ void execute_op_distances(ByteReader& r, ByteWriter& w) {
     if (nt <= 1) {
         worker_fn();
     } else {
-        std::vector<std::thread> pool;
+        std::vector<std::jthread> pool;
         pool.reserve(nt);
         for (uint32_t t = 0; t < nt; ++t) {
             pool.emplace_back(worker_fn);
         }
-        for (auto& th : pool) {
-            th.join();
-        }
+    }
+    if (first_exc) {
+        std::rethrow_exception(first_exc);
     }
 
+    w.reserve(4 + n_pairs * 4);
+    w.write_u32(n);
     for (float v : condensed) {
         w.write_f32(v);
     }
@@ -1779,6 +1912,12 @@ int serve_stream(int in_fd, int out_fd) {
                 default:
                     throw ProtocolError("unknown opcode: " + std::to_string(op));
             }
+            if (reader.remaining() != 0) {
+                throw ProtocolError("unexpected trailing bytes in request payload");
+            }
+            if (resp_buf.size() > MAX_PAYLOAD_LEN) {
+                throw InvalidArgumentError("response payload exceeds FMS1 frame limit");
+            }
         } catch (const InvalidArgumentError& e) {
             status = STATUS_INVALID_ARGUMENT;
             err_text = e.what();
@@ -1807,13 +1946,16 @@ int serve_stream(int in_fd, int out_fd) {
     }
 }
 
-std::atomic<int> g_listen_fd{-1};
-std::string g_socket_path;
+std::atomic<bool> g_stop_requested{false};
+std::atomic<int> g_wakeup_write_fd{-1};
 
 void handle_term_signal(int) {
-    int fd = g_listen_fd.exchange(-1);
-    if (fd >= 0) {
-        ::close(fd);
+    g_stop_requested.store(true, std::memory_order_relaxed);
+    int wfd = g_wakeup_write_fd.load(std::memory_order_relaxed);
+    if (wfd >= 0) {
+        const uint8_t b = 1;
+        ssize_t ignored = ::write(wfd, &b, 1);
+        (void)ignored;
     }
 }
 
@@ -1828,41 +1970,68 @@ int serve_unix_socket(const std::string& sock_path) {
         std::fprintf(stderr, "famsad: socket path too long (%zu bytes)\n", sock_path.size());
         return 2;
     }
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sock_path.data(), sock_path.size());
 
-    // Unlink any stale socket file first (only if it is a socket or does not exist).
+    // Check existing path: refuse to unlink non-sockets or hijack a live listening socket.
     struct stat st{};
     if (::lstat(sock_path.c_str(), &st) == 0) {
         if (!S_ISSOCK(st.st_mode)) {
             std::fprintf(stderr, "famsad: refusing to unlink non-socket path %s\n", sock_path.c_str());
             return 2;
         }
+        int probe_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (probe_fd >= 0) {
+            int crc = ::connect(probe_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+            int cerr = errno;
+            ::close(probe_fd);
+            if (crc == 0 || cerr == EAGAIN || cerr == EACCES) {
+                std::fprintf(
+                    stderr,
+                    "famsad: another server is already active on socket %s\n",
+                    sock_path.c_str());
+                return 2;
+            }
+        }
         ::unlink(sock_path.c_str());
     }
 
-    int listen_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (listen_fd < 0) {
-        std::perror("famsad: socket");
+    int pipe_fds[2] = {-1, -1};
+    if (::pipe2(pipe_fds, O_NONBLOCK | O_CLOEXEC) < 0) {
+        std::perror("famsad: pipe2");
         return 1;
     }
 
-    addr.sun_family = AF_UNIX;
-    std::memcpy(addr.sun_path, sock_path.data(), sock_path.size());
+    int listen_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd < 0) {
+        std::perror("famsad: socket");
+        ::close(pipe_fds[0]);
+        ::close(pipe_fds[1]);
+        return 1;
+    }
 
-    if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+    mode_t old_umask = ::umask(0077);
+    int bind_rc = ::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    ::umask(old_umask);
+    if (bind_rc < 0) {
         std::perror("famsad: bind");
         ::close(listen_fd);
+        ::close(pipe_fds[0]);
+        ::close(pipe_fds[1]);
         return 1;
     }
 
     if (::listen(listen_fd, 128) < 0) {
         std::perror("famsad: listen");
         ::close(listen_fd);
+        ::close(pipe_fds[0]);
+        ::close(pipe_fds[1]);
         ::unlink(sock_path.c_str());
         return 1;
     }
 
-    g_listen_fd.store(listen_fd);
-    g_socket_path = sock_path;
+    g_stop_requested.store(false, std::memory_order_relaxed);
+    g_wakeup_write_fd.store(pipe_fds[1], std::memory_order_relaxed);
 
     struct sigaction sa{};
     sa.sa_handler = handle_term_signal;
@@ -1870,25 +2039,85 @@ int serve_unix_socket(const std::string& sock_path) {
     ::sigaction(SIGINT, &sa, nullptr);
     ::sigaction(SIGTERM, &sa, nullptr);
 
-    while (true) {
-        int client_fd = ::accept(listen_fd, nullptr, nullptr);
-        if (client_fd < 0) {
-            if (errno == EINTR && g_listen_fd.load() >= 0) {
+    std::mutex client_mtx;
+    std::condition_variable client_cv;
+    size_t active_clients = 0;
+
+    while (!g_stop_requested.load(std::memory_order_relaxed)) {
+        pollfd pfds[2]{};
+        pfds[0].fd = listen_fd;
+        pfds[0].events = POLLIN;
+        pfds[1].fd = pipe_fds[0];
+        pfds[1].events = POLLIN;
+
+        int prc = ::poll(pfds, 2, -1);
+        if (prc < 0) {
+            if (errno == EINTR) {
                 continue;
             }
             break;
         }
-        std::thread([client_fd]() {
-            (void)serve_stream(client_fd, client_fd);
+        if ((pfds[1].revents & POLLIN) != 0 || g_stop_requested.load(std::memory_order_relaxed)) {
+            break;
+        }
+        if ((pfds[0].revents & POLLIN) == 0) {
+            continue;
+        }
+
+        int client_fd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+        if (client_fd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK ||
+                errno == ECONNABORTED || errno == EPROTO) {
+                continue;
+            }
+            if (errno == EMFILE || errno == ENFILE) {
+                ::usleep(10000);
+                continue;
+            }
+            break;
+        }
+
+        {
+            std::unique_lock<std::mutex> lk(client_mtx);
+            client_cv.wait(lk, [&]() {
+                return active_clients < MAX_SOCKET_CLIENTS ||
+                       g_stop_requested.load(std::memory_order_relaxed);
+            });
+            if (g_stop_requested.load(std::memory_order_relaxed)) {
+                ::close(client_fd);
+                break;
+            }
+            ++active_clients;
+        }
+
+        try {
+            std::thread([client_fd, &client_mtx, &client_cv, &active_clients]() {
+                (void)serve_stream(client_fd, client_fd);
+                ::close(client_fd);
+                std::lock_guard<std::mutex> lk(client_mtx);
+                --active_clients;
+                client_cv.notify_all();
+            }).detach();
+        } catch (...) {
             ::close(client_fd);
-        }).detach();
+            std::lock_guard<std::mutex> lk(client_mtx);
+            --active_clients;
+            client_cv.notify_all();
+        }
     }
 
-    int fd = g_listen_fd.exchange(-1);
-    if (fd >= 0) {
-        ::close(fd);
-    }
+    g_wakeup_write_fd.store(-1, std::memory_order_relaxed);
+    ::close(listen_fd);
     ::unlink(sock_path.c_str());
+
+    // Wait for all in-flight client threads to finish before C++ static destructors run.
+    {
+        std::unique_lock<std::mutex> lk(client_mtx);
+        client_cv.wait(lk, [&]() { return active_clients == 0; });
+    }
+
+    ::close(pipe_fds[0]);
+    ::close(pipe_fds[1]);
     return 0;
 }
 

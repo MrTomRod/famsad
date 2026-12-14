@@ -34,6 +34,7 @@ import argparse
 from pathlib import Path
 import re
 import shutil
+import tempfile
 
 
 def replace_exact(
@@ -330,12 +331,18 @@ CSequence& CSequence::operator=(CSequence&& x) noexcept""",
 
 \treturn *this;
 }\n*/""",
-        """\tthis->sequence_no = move(x.sequence_no);
+        """\tif (this == &x)
+\t\treturn *this;
+
+\tthis->sequence_no = move(x.sequence_no);
 \tthis->original_no = move(x.original_no);
 \tthis->length = move(x.length);
 \tthis->id = move(x.id);
 
-\tdelete_arr_ptr(this->data);
+\tif (this->mma)
+\t\tthis->mma->deallocate(this->data);
+\telse
+\t\tdelete_arr_ptr(this->data);
 \tthis->data = x.data;
 \tx.data = nullptr;
 \tdata_size = x.data_size;
@@ -718,6 +725,319 @@ static inline uint64_t read_xcr0()
         "\t\t\tgap_ranges[2][i] = gap_ranges[1][i] + gap_ranges[1][i + 1];",
     )
 
+    # 14. Memory-safety, guide-tree sentinel, and thread-pool/barrier hardening:
+    #     a) sequence.cpp:
+    #        - search `mapping_table + 24` (`NO_AMINOACIDS`) instead of `+ 25` so '\0' never matches
+    #          the C-string terminator at index 24 and indexes out-of-bounds into `score_matrix[24]`,
+    #        - lowercase-fold only ASCII 'a'..'z' instead of `c > 'Z'` (preserves '_', '~', etc.),
+    #        - keep `symbols_size == size` in `CGappedSequence::InsertFront` (eliminates 1-byte
+    #          heap-buffer-overread in `CGappedSequence` copy constructor), guard null `symbols`,
+    #          and compare all `symbols_size + 1` elements (`GUARD` + residues) in `operator==`.
+    replace_exact(
+        dst / "src/core/sequence.cpp",
+        """\t\tif(c > 'Z') {
+\t\t\tc -= 32;
+\t\t\tuppercase[i_out] = false;
+\t\t}
+\t\telse {
+\t\t\tuppercase[i_out] = true;
+\t\t}
+
+\t\tchar *q = find(mapping_table, mapping_table+25, c);
+\t\tif (q == mapping_table + 25) {""",
+        """\t\tif (static_cast<unsigned char>(c) >= 'a' && static_cast<unsigned char>(c) <= 'z') {
+\t\t\tc -= 32;
+\t\t\tuppercase[i_out] = false;
+\t\t}
+\t\telse {
+\t\t\tuppercase[i_out] = true;
+\t\t}
+
+\t\tchar *q = (c == '\\0') ? (mapping_table + 24) : find(mapping_table, mapping_table + 24, c);
+\t\tif (q == mapping_table + 24) {""",
+    )
+    replace_exact(
+        dst / "src/core/sequence.cpp",
+        """\t\t\tif (c > 'Z') {
+\t\t\t\tc -= 32;
+\t\t\t\tuppercase[is] = false;
+\t\t\t}
+\t\t\telse {
+\t\t\t\tuppercase[is] = true;
+\t\t\t}
+\t\t\tchar* q = find(mapping_table, mapping_table + 25, c);
+\t\t\tif (q == mapping_table + 25) {""",
+        """\t\t\tif (static_cast<unsigned char>(c) >= 'a' && static_cast<unsigned char>(c) <= 'z') {
+\t\t\t\tc -= 32;
+\t\t\t\tuppercase[is] = false;
+\t\t\t}
+\t\t\telse {
+\t\t\t\tuppercase[is] = true;
+\t\t\t}
+\t\t\tchar* q = (c == '\\0') ? (mapping_table + 24) : find(mapping_table, mapping_table + 24, c);
+\t\t\tif (q == mapping_table + 24) {""",
+    )
+    replace_exact(
+        dst / "src/core/sequence.cpp",
+        """\tif (mma)
+\t\tsymbols = (symbol_t*)mma->allocate(symbols_size + 1);
+\telse
+\t\tsymbols = new symbol_t[symbols_size + 1];
+
+\t
+\tcopy_n(_gapped_sequence.symbols, symbols_size + 1, symbols);""",
+        """\tif (_gapped_sequence.symbols)
+\t{
+\t\tif (mma)
+\t\t\tsymbols = (symbol_t*)mma->allocate(symbols_size + 1);
+\t\telse
+\t\t\tsymbols = new symbol_t[symbols_size + 1];
+\t\tcopy_n(_gapped_sequence.symbols, symbols_size + 1, symbols);
+\t}
+\telse
+\t{
+\t\tsymbols = nullptr;
+\t}""",
+    )
+    replace_exact(
+        dst / "src/core/sequence.cpp",
+        "\treturn equal(symbols, symbols + symbols_size, gs.symbols);",
+        """\tif (!symbols || !gs.symbols)
+\t\treturn symbols == gs.symbols;
+\treturn equal(symbols, symbols + symbols_size + 1, gs.symbols);""",
+    )
+    replace_exact(
+        dst / "src/core/sequence.cpp",
+        """void CGappedSequence::InsertFront(symbol_t new_symbol)
+{
+\t// It is assumed that there is a room in memory for extension by 1 symbol
+\tcopy_backward(symbols, symbols + symbols_size, symbols + symbols_size + 1);
+\t++symbols_size;
+\t*symbols = new_symbol;
+}""",
+        """void CGappedSequence::InsertFront(symbol_t new_symbol)
+{
+\t// `symbols` was allocated with `size + 1` slots (`symbols_size == size`), matching
+\t// `CGappedSequence(id, seq)` where `symbols[0] == GUARD` and `symbols_size == size`.
+\tcopy_backward(symbols, symbols + symbols_size, symbols + symbols_size + 1);
+\t*symbols = new_symbol;
+}""",
+    )
+
+    #     b) AbstractTreeGenerator.hpp, Clustering.cpp, FastTree.cpp:
+    #        Prevent `lcs == 0` (disjoint sequences sharing 0 standard residues) from returning
+    #        `FLT_MAX (~3.4e38f)`, which exceeds `UPGMA::BIG_DIST (1e29f)` (segfaulting UPGMA) and
+    #        overflows `float` distance sums to `+inf`/`NaN` in NeighborJoining and Medoid/PartTree.
+    atg_path = dst / "src/tree/AbstractTreeGenerator.hpp"
+    atg_txt = atg_path.read_text(encoding="utf-8")
+    old_sentinel = "return nextafter(numeric_limits<T>::max(), 0);"
+    new_sentinel = "return (sizeof(T) == sizeof(float)) ? static_cast<T>(1e15f) : static_cast<T>(1e100);"
+    if new_sentinel not in atg_txt:
+        if atg_txt.count(old_sentinel) != 2:
+            raise RuntimeError("Expected 2 zero-LCS sentinels in AbstractTreeGenerator.hpp")
+        atg_path.write_text(atg_txt.replace(old_sentinel, new_sentinel), encoding="utf-8")
+
+    replace_exact(
+        dst / "src/tree/Clustering.cpp",
+        "\tconstexpr float INF = std::numeric_limits<float>::max();",
+        "\tconstexpr float INF = std::numeric_limits<float>::infinity();",
+    )
+    replace_exact(
+        dst / "src/tree/FastTree.cpp",
+        "\t\tfloat best_cost = std::numeric_limits<float>::max();",
+        "\t\tfloat best_cost = std::numeric_limits<float>::infinity();",
+    )
+
+    #     c) msa.cpp & msa_refinement.cpp:
+    #        Eliminate per-alignment `new CProfile` leak in `CFAMSA::ComputeAlignment`, clean up
+    #        any unconsumed `profiles` map entries in `~CFAMSA()`, and make `RefineAlignment`
+    #        exception-safe with `std::unique_ptr<CProfile>`.
+    replace_exact(
+        dst / "src/msa.cpp",
+        """CFAMSA::~CFAMSA()
+{
+\tdelete final_profile;
+}""",
+        """CFAMSA::~CFAMSA()
+{
+\tfor (auto& kv : profiles)
+\t{
+\t\tif (kv.second != final_profile)
+\t\t\tdelete kv.second;
+\t}
+\tprofiles.clear();
+\tdelete final_profile;
+}""",
+    )
+    replace_exact(
+        dst / "src/msa.cpp",
+        """\tCProfile* profile = new CProfile(&params, &atp);
+
+\tprofile->Clear();""",
+        "\tCProfile* profile = nullptr;",
+    )
+    replace_exact(
+        dst / "src/msa.cpp",
+        """\tprofile = profiles.begin()->second;
+
+\treturn profile;""",
+        """\tprofile = profiles.begin()->second;
+\tprofiles.clear();
+
+\treturn profile;""",
+    )
+    replace_exact(
+        dst / "src/msa_refinement.cpp",
+        "#include <iomanip>",
+        "#include <iomanip>\n#include <memory>",
+    )
+    replace_exact(
+        dst / "src/msa_refinement.cpp",
+        "\t\t\tCProfile* prof = new CProfile(&params, &atp);",
+        "\t\t\tstd::unique_ptr<CProfile> prof_owner(new CProfile(&params, &atp));\n\t\t\tCProfile* prof = prof_owner.get();",
+    )
+    replace_exact(
+        dst / "src/msa_refinement.cpp",
+        "\t\t\t\t\tswap(profile_to_refine, prof);",
+        "\t\t\t\t\tprof_owner.release();\n\t\t\t\t\tswap(profile_to_refine, prof);\n\t\t\t\t\tprof_owner.reset(prof);",
+    )
+    replace_exact(
+        dst / "src/msa_refinement.cpp",
+        "\t\t\tdelete prof;",
+        "\t\t\tprof_owner.reset();",
+    )
+
+    #     d) active_thread_pool.h:
+    #        Guard `MAX_POOL_SIZE_HARD_LIMIT` (256), check `t.joinable()` in `cancel()`, and make
+    #        `init_workers` exception-safe if `std::thread` throws `EAGAIN`.
+    replace_exact(
+        atp_h,
+        "#include <stdexcept>",
+        "#include <stdexcept>",
+        already_present=("#include <vector>",),
+    )
+    replace_exact(
+        atp_h,
+        "#include <vector>",
+        "#include <stdexcept>\n#include <vector>",
+    )
+    replace_exact(
+        atp_h,
+        """\t\t\tif (max_pool_size == 0)
+\t\t\t{
+\t\t\t\tbusy_ticks = 0;
+\t\t\t\treturn;
+\t\t\t}""",
+        """\t\t\tif (max_pool_size == 0)
+\t\t\t{
+\t\t\t\tbusy_ticks = 0;
+\t\t\t\treturn;
+\t\t\t}
+\t\t\tif (max_pool_size > MAX_POOL_SIZE_HARD_LIMIT)
+\t\t\t\tthrow std::invalid_argument("active_thread_pool_v2 pool size exceeds MAX_POOL_SIZE_HARD_LIMIT");""",
+    )
+    replace_exact(
+        atp_h,
+        """\t\t\t\tworker_states[i].pool_ptr = nullptr;
+\t\t\t\tworkers[i] = thread([&, i] {worker_body(masks_waiting[i / 64], masks_sleeping[i / 64], worker_states[i], i, busy_ticks); });
+\t\t\t}""",
+        """\t\t\t\tworker_states[i].pool_ptr = nullptr;
+\t\t\t\ttry {
+\t\t\t\t\tworkers[i] = thread([&, i] {worker_body(masks_waiting[i / 64], masks_sleeping[i / 64], worker_states[i], i, busy_ticks); });
+\t\t\t\t} catch (...) {
+\t\t\t\t\tcancel();
+\t\t\t\t\tthrow;
+\t\t\t\t}
+\t\t\t}""",
+    )
+    replace_exact(
+        atp_h,
+        """\t\t\tfor (auto& t : workers)
+\t\t\t\tt.join();""",
+        """\t\t\tfor (auto& t : workers)
+\t\t\t\tif (t.joinable())
+\t\t\t\t\tt.join();""",
+    )
+
+    #     e) MSTPrim.cpp & MSTPrim.h:
+    #        Upgrade spin-barrier atomics from `memory_order_relaxed` to acquire/release so
+    #        multi-threaded MSTPrim is race-free on weak memory models (ARM64), and fix
+    #        `very_verbose_mode` self-initialization in `MSTPrim.h`.
+    mst_txt = mst_path.read_text(encoding="utf-8")
+    mst_txt = mst_txt.replace(
+        "a_cnt0.fetch_sub(1, memory_order_relaxed)",
+        "a_cnt0.fetch_sub(1, memory_order_acq_rel)",
+    )
+    mst_txt = mst_txt.replace(
+        "b_flag0.clear(memory_order_relaxed)",
+        "b_flag0.clear(memory_order_release)",
+    )
+    mst_txt = mst_txt.replace(
+        "b_flag0.test_and_set(memory_order_relaxed)",
+        "b_flag0.test_and_set(memory_order_release)",
+    )
+    mst_txt = mst_txt.replace(
+        "b_flag0.test(memory_order_relaxed)",
+        "b_flag0.test(memory_order_acquire)",
+    )
+    mst_path.write_text(mst_txt, encoding="utf-8")
+
+    replace_exact(
+        dst / "src/tree/MSTPrim.h",
+        "\t\tvery_verbose_mode(very_verbose_mode)",
+        "\t\tvery_verbose_mode(false)",
+    )
+
+    #     f) profile.h & profile.cpp:
+    #        Fix missing semicolon in `#if defined(SIMD_SSE2)` fallback and replace bare
+    #        `assert(0);` branches in `profile.cpp` with `throw std::runtime_error(...)` so
+    #        `-DNDEBUG` release builds never fall through on violated invariants.
+    replace_exact(
+        dst / "src/core/profile.h",
+        "#if defined(SIMD_SSE2)\n\t\tmemset(raw_data, 0, N_ROWS * n_cols * sizeof(T))\n#elif",
+        "#if defined(SIMD_SSE2)\n\t\tmemset(raw_data, 0, N_ROWS * n_cols * sizeof(T));\n#elif",
+    )
+    prof_path = dst / "src/core/profile.cpp"
+    prof_txt = prof_path.read_text(encoding="utf-8")
+    if "#include <stdexcept>" not in prof_txt:
+        prof_txt = prof_txt.replace("#include <future>", "#include <future>\n#include <stdexcept>", 1)
+    prof_txt = prof_txt.replace(
+        "assert(0);",
+        'throw std::runtime_error("FAMSA internal profile invariant violated");',
+    )
+    prof_path.write_text(prof_txt, encoding="utf-8")
+
+
+def _sync_staged_tree(staged: Path, out_dir: Path) -> None:
+    """Sync `staged` into `out_dir`, rewriting only files whose bytes changed so unchanged
+    translation units keep their mtimes across CMake re-configures.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    staged_rel_files: set[Path] = set()
+    for src_file in staged.rglob("*"):
+        rel = src_file.relative_to(staged)
+        dst_file = out_dir / rel
+        if src_file.is_dir():
+            dst_file.mkdir(parents=True, exist_ok=True)
+        else:
+            staged_rel_files.add(rel)
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            new_bytes = src_file.read_bytes()
+            if not dst_file.is_file() or dst_file.read_bytes() != new_bytes:
+                dst_file.write_bytes(new_bytes)
+
+    for existing in sorted(out_dir.rglob("*"), reverse=True):
+        if existing.name == ".patched_v1":
+            continue
+        rel = existing.relative_to(out_dir)
+        if existing.is_file() and rel not in staged_rel_files:
+            existing.unlink()
+        elif existing.is_dir() and not (staged / rel).is_dir():
+            try:
+                existing.rmdir()
+            except OSError:
+                pass
+
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -728,20 +1048,20 @@ def main() -> None:
     src_root: Path = args.famsa_root.resolve()
     out_dir: Path = args.out_dir.resolve()
 
+    with tempfile.TemporaryDirectory(prefix="famsa_stage_") as tmp:
+        tmp_dir = Path(tmp)
+        shutil.copytree(src_root / "src", tmp_dir / "src")
+        (tmp_dir / "libs").mkdir(parents=True, exist_ok=True)
+        shutil.copytree(
+            src_root / "libs/refresh/active_thread_pool",
+            tmp_dir / "libs/refresh/active_thread_pool",
+        )
+        patch_tree(tmp_dir)
+        _sync_staged_tree(tmp_dir, out_dir)
+
     marker = out_dir / ".patched_v1"
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    shutil.copytree(src_root / "src", out_dir / "src")
-    (out_dir / "libs").mkdir(parents=True, exist_ok=True)
-    shutil.copytree(
-        src_root / "libs/refresh/active_thread_pool",
-        out_dir / "libs/refresh/active_thread_pool",
-    )
-
-    patch_tree(out_dir)
-    marker.write_text("ok\n", encoding="utf-8")
+    if not marker.is_file():
+        marker.write_text("ok\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -68,7 +68,7 @@ All multi-byte integers and IEEE-754 floats are **little-endian**.
 | `5` | `1` | `u8` | `gt_heuristic`: `0` = `None` (default), `1` = `Medoid` (`ClusterTree`), `2` = `PartTree` |
 | `6` | `1` | `u8` | `refine_mode`: `0` = `Auto` (default, `<= thr_refinement`), `1` = `Off`, `2` = `On` |
 | `7` | `1` | `u8` | `scoring_matrix`: `0` = `PFASUM43` (default), `1` = `PFASUM31`, `2` = `PFASUM60`, `3` = `MIQS` |
-| `8` | `4` | `u32` | `flags` bitmask: `0x01` = `keep_duplicates`, `0x02` = `neutral_x` (zero substitution score for `X`/non-20-AA), `0x04` = `disable_gap_rescaling`, `0x08` = `disable_gap_optimization` |
+| `8` | `4` | `u32` | `flags` bitmask: `0x01` = `keep_duplicates`, `0x02` = `neutral_x` (zero substitution score for `X` and unmapped wildcard residues `U, O, J, ...`), `0x04` = `disable_gap_rescaling`, `0x08` = `disable_gap_optimization`, `0x10` = `refine_profile_merge` (enable post-merge iterative refinement in `ADD` `add_mode = 0`) |
 | `12` | `4` | `u32` | `n_refinements` (`0` = FAMSA default `100`) |
 | `16` | `4` | `u32` | `thr_refinement` (`0` = FAMSA default `1000`) |
 | `20` | `4` | `u32` | `medoid_threshold` (`0` = FAMSA default `2000`) |
@@ -81,15 +81,17 @@ lengths:      [u32; n_seqs]
 concat_bytes: [u8; sum(lengths)]
 ```
 
-Unaligned sequences must be non-empty (`length >= 1`) and must not contain `'-'` (`0x2D`). All non-gap bytes (including non-standard residues `U, O, B, Z, J, X, *` and case) are restored verbatim onto the corresponding aligned non-gap positions in input row order.
+Unaligned sequences must be non-empty (`length >= 1`), must contain only printable ASCII bytes (`0x21..=0x7E`), and must not contain `'-'` (`0x2D`). All non-gap bytes (including non-standard residues `U, O, B, Z, J, X, *` and case) are restored verbatim onto the corresponding aligned non-gap positions in input row order.
 
 ### `Matrix` (`AlignedMatrix`)
 
 ```text
 n_rows: u32
 n_cols: u32
-data:   [u8; n_rows * n_cols]   // row-major ASCII bytes, '-' (0x2D) for gaps
+data:   [u8; n_rows * n_cols]   // row-major printable ASCII bytes (0x21..=0x7E), '-' (0x2D) for gaps
 ```
+
+`n_rows == 0` requires `n_cols == 0`. Note that `CLEAN_MSA` (`CONDENSE` / `TRIM_COLUMNS`) may return `{n_rows > 0, n_cols == 0}` when every column is condensed or trimmed; `ADD` and `ALIGN_PROFILES` require at least 1 non-gap residue per row (`n_cols >= 1`).
 
 ---
 
@@ -132,7 +134,7 @@ data:   [u8; n_rows * n_cols]   // row-major ASCII bytes, '-' (0x2D) for gaps
     - `0x04` = `REFINE` (run score-monotone banded iterative bipartition refinement `CFAMSA::RefineAlignment` on the surviving MSA)
     - `0x08` = `TRIM_COLUMNS` (drop columns whose non-gap occupancy `< min_occupancy`)
   - `min_occupancy: f32` (`0.0..=1.0`, used when `0x08` is set)
-  - `n_keep_rows: u32` (`0` = keep all `0..msa.n_rows` in order; `> 0` = keep/reorder the specified `0`-based row indices, e.g., dropping deleted genome seeds and pinning a new median-length anchor at row `#0`)
+  - `n_keep_rows: u32` (`0` = keep all `0..msa.n_rows` in order; `> 0` = keep/reorder the specified `0`-based row indices, e.g., dropping deleted genome seeds and pinning a new median-length anchor at row `#0`; to keep `0` rows, pass `n_keep_rows = 0` with an empty `0x0` `msa`)
   - `keep_rows: [u32; n_keep_rows]`
   - `msa: Matrix`
 - **Response:** `Matrix`.
